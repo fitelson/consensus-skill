@@ -5,7 +5,7 @@ decisions, paper reviews, and arguments. The runner preserves both participants'
 work in resumable sessions, requires explicit convergence, and produces a durable
 Markdown transcript.
 
-Defaults are fixed: **`claude-opus-5-5` at `xhigh`** and **`gpt-6.1-sol` at
+Defaults are fixed: **`claude-opus-5-5` at `xhigh`** and **`gpt-6.2-sol` at
 `xhigh`**. No dynamic model-documentation fetch occurs by default. Per-run
 `CONSENSUS_*` overrides remain supported; the selected IDs and efforts are
 frozen for the exchange, including synthesis and recovery, and recorded with
@@ -137,17 +137,17 @@ Run `consensus --help` for the complete CLI reference. Important options are:
   and the initial synthesis; default 42000;
 - `--claude-tranche-think TOKENS`: per-call thinking cap; default 7000;
 - `--checkpoint-deadline SECS`: semantic checkpoint interval in ACTIVE work;
-  default 900; distinct from stream activity;
+  default 1800; distinct from stream activity;
 - `--stream-max-bytes N`: raw transport/disk budget per call, including images;
   default 64000000. Media does not consume the semantic report-capture quota;
 - `--event-max-bytes N`: per-JSON-event parsing budget; default 8000000;
 - `--claude-report-deadline SECS`: compatibility name for the shared stream
-  activity interval; default 300, with five consecutive silent intervals;
+  activity interval; default 600, with five consecutive silent intervals;
 - `--claude-recovery-timeout SECS`: bounded same-session report-recovery
-  deadline; default 300; Claude recovery disables thinking;
+  deadline; default 600; Claude recovery disables thinking;
 - `--claude-turn-timeout SECS`: compatibility name for the common non-resettable
-  live research/synthesis call cap; default 1800 for both participants;
-- `--codex-timeout SECS`: Codex live-call deadline; default 1800, positive only,
+  live research/synthesis call cap; default 3600 for both participants;
+- `--codex-timeout SECS`: Codex live-call deadline; default 3600, positive only,
   capped by the common live-call limit; zero is invalid;
 - `--overwrite`: explicitly allow existing output reuse; never permits
   artifact collisions or unsafe symlink redirection;
@@ -164,19 +164,19 @@ report recovery. Synthesis uses its own stable session.
 
 Three independent monitors apply to both participants:
 
-- Semantic progress: emit a six-field checkpoint at least every 900 seconds
+- Semantic progress: emit a six-field checkpoint at least every 1800 seconds
   of ACTIVE work; two consecutive missed semantic deadlines stop the work.
   ACTIVE time carries across tranches and includes report-only recovery;
   exclude only peer waits/idle time. Recovery has the same six-field requirement.
   Ordinary stream traffic is not a semantic checkpoint.
-- Stream liveness: check activity every 300 seconds; five consecutive silent
+- Stream liveness: check activity every 600 seconds; five consecutive silent
   intervals cut off the live call. New activity resets only the silence count.
-- Live-call cap: stop each research or synthesis call after 1800 seconds by
+- Live-call cap: stop each research or synthesis call after 3600 seconds by
   default, even if it keeps streaming. Resume the same session for bounded
-  300-second report recovery, with no new research or tools.
+  600-second report recovery, with no new research or tools.
 
 The default live-call cap is a separate cutoff: with defaults, five silent
-intervals (1500 seconds) or two missed semantic deadlines (1800 seconds of
+intervals (3000 seconds) or two missed semantic deadlines (3600 seconds of
 ACTIVE work) can stop a call first. The cap does not replace either rule or
 reset semantic state. Normal
 unfinished work resumes the same research session at the next tranche.
@@ -298,7 +298,7 @@ the transcript and auxiliary artifacts before sharing them.
 - `CONSENSUS_CODEX_REASONING_EFFORT`
 
 When unset, Claude uses `claude-opus-5-5`/`xhigh` and Codex uses
-`gpt-6.1-sol`/`xhigh`. Both are fixed pins; no model documentation is fetched by
+`gpt-6.2-sol`/`xhigh`. Both are fixed pins; no model documentation is fetched by
 default. Set overrides only for an intentional per-run alternative. No machine
 or app settings are modified. Account/gateway availability remains enforced by
 the CLIs; a rejection is not permission to downgrade silently.

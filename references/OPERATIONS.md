@@ -72,7 +72,7 @@ transport completion, and overall round limits are not interchangeable.
 
 ### Semantic checkpoints
 
-Require a complete six-field semantic checkpoint at least every 900 seconds of
+Require a complete six-field semantic checkpoint at least every 1800 seconds of
 ACTIVE participant work. `--checkpoint-deadline` configures this interval.
 ACTIVE time accumulates across tranches in the same session and includes
 report-only recovery. Exclude only peer waits/idle time; recovery has the same
@@ -87,7 +87,7 @@ checkpoint reports semantics; it does not certify the truth of claimed facts.
 
 ### Stream liveness
 
-The independent stream-activity interval defaults to 300 seconds. At each
+The independent stream-activity interval defaults to 600 seconds. At each
 boundary, new journal activity resets the silence count; no activity adds one
 silence strike. Five consecutive silent intervals cut off the live call and
 permit bounded same-session report recovery. Activity resets only silence, not
@@ -99,16 +99,16 @@ refers to stream activity.
 
 ### Live-call and recovery limits
 
-Every live research or synthesis call for either participant is capped at 1800
+Every live research or synthesis call for either participant is capped at 3600
 seconds by default, regardless of ongoing activity. The legacy
 `--claude-turn-timeout` option configures this common cap. `--codex-timeout`
-defaults to 1800, must be positive, and is capped by the common live-call limit;
+defaults to 3600, must be positive, and is capped by the common live-call limit;
 zero does not mean unlimited.
 
-With defaults, five silent intervals (1500 seconds) or two missed semantic
-deadlines (1800 seconds of ACTIVE work) can stop a call before or together with
+With defaults, five silent intervals (3000 seconds) or two missed semantic
+deadlines (3600 seconds of ACTIVE work) can stop a call before or together with
 this cap. It is a separate cutoff, not an implementation of either stop rule.
-After a call cutoff, same-session report recovery is bounded to 300 seconds by
+After a call cutoff, same-session report recovery is bounded to 600 seconds by
 default (`--claude-recovery-timeout`). Recovery performs no new research or
 tool use; Claude recovery disables thinking. Do not turn a transport error
 into an invented `DISAGREE` verdict.
@@ -342,7 +342,7 @@ private diagnostic material should enter public source or release artifacts.
 
 ## Fixed models and overrides
 
-Defaults are fixed `claude-opus-5-5`/`xhigh` and `gpt-6.1-sol`/`xhigh`.
+Defaults are fixed `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh`.
 No dynamic model-documentation fetch occurs by default. Do not substitute
 machine/app defaults, older models, or cheaper models silently. Do not alter
 unrelated local configuration.

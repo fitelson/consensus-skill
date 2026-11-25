@@ -14,7 +14,7 @@ behavioral contract.
 When changing the runner:
 
 - preserve the fixed defaults `claude-opus-5-5`/`xhigh` and
-  `gpt-6.1-sol`/`xhigh`, per-run `CONSENSUS_*` overrides, and no documentation
+  `gpt-6.2-sol`/`xhigh`, per-run `CONSENSUS_*` overrides, and no documentation
   fetch by default; do not change machine or app defaults;
 - keep both participants' research sessions stable across normal tranches and
   bounded same-session recovery;
@@ -22,10 +22,10 @@ When changing the runner:
 - journal timestamped stdout/stderr read chunks, not individual CLI events;
   create all main artifacts, including the transcript, privately with mode `0600`;
 - enforce protocol version 3: six-field semantic checkpoints at least every
-  900 seconds of ACTIVE work, including report-only recovery and excluding only
+  1800 seconds of ACTIVE work, including report-only recovery and excluding only
   peer waits/idle time; stop after two consecutive missed semantic deadlines,
-  separate from the 300-second/five-silent-interval call cutoff;
-- retain the common 1800-second live-call cap and bounded 300-second recovery;
+  separate from the 600-second/five-silent-interval call cutoff;
+- retain the common 3600-second live-call cap and bounded 600-second recovery;
 - validate completed reports from both participants and synthesis; two adjacent
   completed `DISAGREE`/`NONE` reports from either side stall the exchange,
   while substantive progress resets the stall count;

@@ -16,7 +16,7 @@ the repository. Never use or edit an independent deployed copy.
 ## Requirements
 
 - `claude` and `codex` must be installed, authenticated, and on `PATH`.
-- Fixed defaults are `claude-opus-5-5`/`xhigh` and `gpt-6.1-sol`/`xhigh`.
+- Fixed defaults are `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh`.
   No dynamic documentation fetch occurs by default. Freeze the selected models
   and efforts for research, recovery, compression, and synthesis; Claude
   report recovery still disables thinking.
@@ -36,14 +36,14 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Read
 
 - Both participants stream into runner-owned private fsynced journals and keep
   stable research sessions across normal tranches and recovery.
-- Both emit six-field semantic checkpoints at least every 900 seconds of ACTIVE
+- Both emit six-field semantic checkpoints at least every 1800 seconds of ACTIVE
   work; two consecutive missed semantic deadlines stop the work. ACTIVE time
   carries across tranches and includes report-only recovery; exclude only peer
   waits/idle time. Recovery has the same six-field requirement.
-- Stream activity is separate: check every 300 seconds; five consecutive silent
+- Stream activity is separate: check every 600 seconds; five consecutive silent
   intervals cut off the live call. Traffic resets silence, not semantic misses.
-- Every live research/synthesis call has an independent 1800-second cap by
-  default. Recovery resumes the same session within a bounded 300 seconds,
+- Every live research/synthesis call has an independent 3600-second cap by
+  default. Recovery resumes the same session within a bounded 600 seconds,
   without new research or tools. A cap or transport failure is not `DISAGREE`.
 - Each completed report begins with one coherent six-field `CHECKPOINT` and
   requires a nonempty answer and literal final-line `VERDICT: AGREE` or
@@ -148,18 +148,18 @@ truncate the answer. Failed compression does not make an overlong report valid.
 - `--think TOKENS`: aggregate requested Claude thinking ceiling across fresh
   and resumed research tranches and synthesis; default 42000.
 - `--claude-tranche-think TOKENS`: per-call thinking cap; default 7000.
-- `--checkpoint-deadline SECS`: semantic interval in ACTIVE work; default 900.
+- `--checkpoint-deadline SECS`: semantic interval in ACTIVE work; default 1800.
 - `--stream-max-bytes N`: raw transport/disk budget per call, including media;
   default 64000000. Media is journaled, not counted as returned-report capture.
 - `--event-max-bytes N`: individual JSON-event parsing budget; default 8000000.
 - `--claude-report-deadline SECS`: shared stream-activity interval compatibility
-  option; default 300, with five consecutive silent intervals.
+  option; default 600, with five consecutive silent intervals.
   The older `--claude-timeout` spelling is an alias.
 - `--claude-recovery-timeout SECS`: bounded same-session report-recovery
-  deadline; default 300; Claude recovery disables thinking.
+  deadline; default 600; Claude recovery disables thinking.
 - `--claude-turn-timeout SECS`: common live-call cap compatibility option;
-  default 1800 for both participants; activity never resets it.
-- `--codex-timeout SECS`: default 1800; positive only and capped by the common
+  default 3600 for both participants; activity never resets it.
+- `--codex-timeout SECS`: default 3600; positive only and capped by the common
   live-call limit. Zero is invalid.
 - `--save FILE`: atomic Markdown transcript path.
 - `--progress FILE`: fsynced Markdown event log path.

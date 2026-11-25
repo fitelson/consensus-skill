@@ -30,7 +30,7 @@ retired and must not be recreated.
 
 Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 
-1. Default to `claude-opus-5-5`/`xhigh` and `gpt-6.1-sol`/`xhigh` using fixed
+1. Default to `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh` using fixed
    pins, with no dynamic documentation fetch by default. Honor per-run
    `CONSENSUS_*` overrides, freeze the selection for the exchange, and record
    its provenance. Never silently downgrade or change machine/app defaults.
@@ -40,19 +40,19 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 3. Stream both participants into separate runner-owned private fsynced journals.
    Journal timestamped stdout/stderr read chunks, not individual CLI events.
    Deliver generated prompts and context through stdin, not CLI arguments.
-4. Require six-field semantic checkpoints at least every 900 seconds of ACTIVE
+4. Require six-field semantic checkpoints at least every 1800 seconds of ACTIVE
    participant work. Track ACTIVE time across tranches, including report-only
    recovery; exclude only peer waits/idle time. Recovery has the same six-field
    requirement. Stop after two consecutive missed semantic deadlines. Stream
    traffic does not satisfy or reset this rule.
-5. Independently check stream activity every 300 seconds by default. Five
+5. Independently check stream activity every 600 seconds by default. Five
    consecutive silent intervals cut off the live call; activity resets only
    that silence counter.
-6. Cap every live research or synthesis call for either participant at 1800
+6. Cap every live research or synthesis call for either participant at 3600
    seconds by default, without resetting on activity. `--claude-turn-timeout`
    remains the compatibility option for the common cap; `--codex-timeout`
-   defaults to 1800, must be positive, and cannot exceed the common cap.
-7. Use bounded same-session report recovery, at most 300 seconds by default,
+   defaults to 3600, must be positive, and cannot exceed the common cap.
+7. Use bounded same-session report recovery, at most 600 seconds by default,
    without new research or tool use. Claude recovery disables thinking.
    Transport failure is not a semantic `DISAGREE` verdict.
 8. Validate one coherent completed report: its final complete six-field
@@ -277,3 +277,15 @@ Private audit reports, logs, fixtures, and raw journals remain outside Git.
 No live provider calls or unrelated installed settings were changed. Offline
 acceptance does not certify live-provider behavior or same-user filesystem
 isolation; these limits remain explicit in the operations reference.
+
+November 25, 2026 default change, at the maintainer's request: every default
+time limit is doubled, and the default Codex model is now `gpt-6.2-sol`/`xhigh`
+(previously `gpt-6.1-sol`/`xhigh`; the local Codex model cache lists `xhigh`
+for it). New defaults: semantic checkpoint interval 1800 s (was 900), stream
+activity interval 600 s with five silent intervals (was 300), common live-call
+cap and `--codex-timeout` 3600 s (were 1800), and same-session recovery 600 s
+(was 300). The participant prompts now state the configured activity and
+checkpoint intervals instead of hard-coded "five-minute" and "15 minutes".
+Explicit flags and `CONSENSUS_*` overrides are unchanged; machine/app
+settings were not modified. New hardening regressions pin the doubled defaults
+and the prompt interval text.

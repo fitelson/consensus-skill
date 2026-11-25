@@ -47,7 +47,7 @@ CLAUDE_COL, CODEX_COL, SYS_COL = _c("38;5;208"), _c("38;5;39"), _c("38;5;244")
 
 # Freeze the requested defaults; explicit environment pins override per run.
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
-DEFAULT_CODEX_MODEL = "gpt-6.1-sol"
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
 CLAUDE_MODEL = os.environ.get("CONSENSUS_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL
 CLAUDE_EFFORT = os.environ.get("CONSENSUS_CLAUDE_EFFORT") or "xhigh"
 CODEX_MODEL = os.environ.get("CONSENSUS_CODEX_MODEL") or DEFAULT_CODEX_MODEL
@@ -61,7 +61,7 @@ REPORT_MAX_BYTES = 40000
 CAPTURE_MAX_BYTES = 2_000_000
 STREAM_MAX_BYTES = 64_000_000
 EVENT_MAX_BYTES = 8_000_000
-CHECKPOINT_DEADLINE = 900
+CHECKPOINT_DEADLINE = 1800
 
 
 def read_model_doc(provider):
@@ -153,15 +153,15 @@ def resolve_models():
                   else "skill default: " + model)
         selections[provider] = {"model": model, "effort": effort, "source": source}
     return {"resolved_at": datetime.now().isoformat(timespec="seconds"),
-            "selection_policy": "Defaults: Opus 5.5 and GPT 6.1 Sol; extra-high effort; explicit overrides honored",
+            "selection_policy": "Defaults: Opus 5.5 and GPT 6.2 Sol; extra-high effort; explicit overrides honored",
             "models": selections}
 
-CLAUDE_REPORT_DEADLINE = 300  # shared stream-activity interval, not semantic checkpoints
+CLAUDE_REPORT_DEADLINE = 600  # shared stream-activity interval, not semantic checkpoints
 CLAUDE_TRANCHE_THINK = 7000  # max extended-thinking tokens in one Claude tranche
-CLAUDE_RECOVERY_TIMEOUT = 300
+CLAUDE_RECOVERY_TIMEOUT = 600
 CLAUDE_MAX_CONSECUTIVE_MISSES = 5
-CLAUDE_TURN_TIMEOUT = 1800
-CODEX_TIMEOUT = 1800
+CLAUDE_TURN_TIMEOUT = 3600
+CODEX_TIMEOUT = 3600
 SUBAGENTS = 0  # concurrent same-model sub-agents per research turn; 0 forbids them
 PROTOCOL_VERSION = 3
 
@@ -193,13 +193,13 @@ disagreement about the answer or its support remains.
 not filler.
 - Participant durability rule: work in a long-lived, resumable research session. \
 The runner fsyncs every streamed event to its own durable journal and checks \
-for new activity at five-minute boundaries. It allows five consecutive silent \
+for new activity every {activity_interval}. It allows five consecutive silent \
 intervals before terminating the live process, then resumes the same Claude \
 session for a short bounded recovery report. Emit concise cumulative \
 status before extended silent work when possible. If more work remains, return \
 the best current report and use VERDICT: DISAGREE; the next debate round will \
 continue from it. Never rely only on an eventual final response to preserve work.
-- Both participants: emit a six-field checkpoint at least every 15 minutes of \
+- Both participants: emit a six-field checkpoint at least every {checkpoint_interval} of \
 active work and finish each bounded tranche with a micro-report before resuming \
 the same session. Stream noise is not a semantic checkpoint. Two consecutive \
 missed semantic deadlines or completed no-progress micro-reports stop work.
@@ -286,7 +286,7 @@ Use them when the work splits into independent pieces; skip them when it does no
 {mechanics} Each sub-agent runs on your own model and effort; do not request a \
 different model. Give each one a self-contained task that should finish within 10 \
 minutes. Emit a checkpoint before launching sub-agents and again after they return, \
-because the 15-minute checkpoint clock keeps running while you wait. Sub-agents \
+because the checkpoint deadline ({checkpoint_interval}) keeps running while you wait. Sub-agents \
 must not spawn sub-agents, invoke consensus, or call another model. Treat their \
 results as evidence to verify, not as conclusions. You alone write this turn's \
 checkpoint, report, and verdict, and you must not finish the turn while any \
@@ -301,10 +301,19 @@ SUBAGENT_MECHANICS = {
 }
 
 
+def _duration(seconds):
+    """Render a configured interval for participant-facing prompt text."""
+    if seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{minutes} minute" + ("" if minutes == 1 else "s")
+    return f"{seconds} seconds"
+
+
 def build_prompt(me, other, question, turns, opening, context=""):
     if SUBAGENTS > 0:
         delegation = DELEGATION_SUBAGENTS.format(
-            count=SUBAGENTS, other=other, mechanics=SUBAGENT_MECHANICS[me])
+            count=SUBAGENTS, other=other, mechanics=SUBAGENT_MECHANICS[me],
+            checkpoint_interval=_duration(CHECKPOINT_DEADLINE))
     else:
         delegation = DELEGATION_FORBIDDEN
     if turns:
@@ -320,6 +329,8 @@ def build_prompt(me, other, question, turns, opening, context=""):
         me=me, other=other, question=question, transcript=transcript,
         task=task, context=context, delegation=delegation,
         report_max_tokens=REPORT_MAX_TOKENS,
+        activity_interval=_duration(CLAUDE_REPORT_DEADLINE),
+        checkpoint_interval=_duration(CHECKPOINT_DEADLINE),
     )
 
 
@@ -421,7 +432,7 @@ def provider_exit_error(provider, code):
 
 class CheckpointMonitor:
     """Semantic deadlines accumulate only while this participant is active."""
-    def __init__(self, interval=900, on_miss=None):
+    def __init__(self, interval=CHECKPOINT_DEADLINE, on_miss=None):
         self.interval = interval
         self.remaining = interval
         self.misses = 0
@@ -1224,8 +1235,9 @@ def main():
                          "(default: consensus_<timestamp>.md in the current directory)")
     ap.add_argument("--no-save", action="store_true", help="do not write a transcript file")
     ap.add_argument("--overwrite", action="store_true", help="explicitly replace existing output artifacts")
-    ap.add_argument("--checkpoint-deadline", type=int, default=900,
-                    help="semantic checkpoint interval for both participants (default 900)")
+    ap.add_argument("--checkpoint-deadline", type=int, default=CHECKPOINT_DEADLINE,
+                    help="semantic checkpoint interval for both participants "
+                         f"(default {CHECKPOINT_DEADLINE})")
     ap.add_argument("--stream-max-bytes", type=int, default=STREAM_MAX_BYTES,
                     help="raw transport limit per call, including media (default 64000000)")
     ap.add_argument("--event-max-bytes", type=int, default=EVENT_MAX_BYTES,

@@ -17,7 +17,7 @@ network access or model charges.
 
 For every behavioral change:
 
-- preserve fixed `claude-opus-5-5`/`xhigh` and `gpt-6.1-sol`/`xhigh` defaults,
+- preserve fixed `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh` defaults,
   per-run `CONSENSUS_*` overrides, and no documentation fetch by default;
 - do not modify unrelated machine or app defaults;
 - keep stable research sessions for both participants across normal tranches,
@@ -25,10 +25,10 @@ For every behavioral change:
 - journal timestamped stdout/stderr read chunks, not individual CLI events;
   create all main artifacts, including the transcript, with private mode `0600`;
 - apply protocol version 3 equally: six-field semantic checkpoints at least
-  every 900 seconds of ACTIVE work, including report-only recovery and excluding
+  every 1800 seconds of ACTIVE work, including report-only recovery and excluding
   only peer waits/idle time; stop after two consecutive missed semantic deadlines;
-- keep the separate 300-second/five-silent-interval monitor, common 1800-second
-  live-call cap, and bounded 300-second recovery;
+- keep the separate 600-second/five-silent-interval monitor, common 3600-second
+  live-call cap, and bounded 600-second recovery;
 - require coherent completed checkpoint/verdict reports from both participants;
   two adjacent completed `DISAGREE`/`NONE` reports from either side stall, and
   substantive progress resets the count;

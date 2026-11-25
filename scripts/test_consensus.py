@@ -353,11 +353,11 @@ def main():
         neutral_codex_args = json.loads(codex_log.read_text().splitlines()[0])["argv"]
         assert neutral_claude_args[neutral_claude_args.index("--model") + 1] == "claude-opus-5-5"
         assert neutral_claude_args[neutral_claude_args.index("--effort") + 1] == "xhigh"
-        assert neutral_codex_args[neutral_codex_args.index("--model") + 1] == "gpt-6.1-sol"
+        assert neutral_codex_args[neutral_codex_args.index("--model") + 1] == "gpt-6.2-sol"
         assert 'model_reasoning_effort="xhigh"' in neutral_codex_args
         assert json.loads(claude_log.read_text().splitlines()[0])["effort_env"] == "xhigh"
         protocol = json.loads((root / "latest-high-defaults.progress.md.protocol.json").read_text())
-        assert protocol["model_selection"]["models"]["openai"]["model"] == "gpt-6.1-sol"
+        assert protocol["model_selection"]["models"]["openai"]["model"] == "gpt-6.2-sol"
         assert protocol["model_selection"]["models"]["claude"] == {
             "model": "claude-opus-5-5", "effort": "xhigh",
             "source": "skill default: claude-opus-5-5",

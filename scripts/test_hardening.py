@@ -52,7 +52,7 @@ def report(body=ANSWER, *, verdict="AGREE", new_results="NEW: checked fact"):
     return f"{checkpoint(new_results)}\n\n{body}\nVERDICT: {verdict}"
 
 
-def metadata(value="gpt-6.1-sol"):
+def metadata(value="gpt-6.2-sol"):
     return f"---\nlatestModelInfo:\n  model: {value}\n---\nGuide body.\n"
 
 
@@ -559,26 +559,26 @@ class ArtifactReservationTests(RunnerCase):
 class StructuredMetadataTests(RunnerCase):
     def test_direct_scalar_model_variants(self):
         parser = self.helper("parse_openai_model")
-        for value in ("gpt-6.1-sol", "'gpt-6.1-sol'", '"gpt-6.1-sol"'):
+        for value in ("gpt-6.2-sol", "'gpt-6.2-sol'", '"gpt-6.2-sol"'):
             with self.subTest(value=value):
-                self.assertEqual(parser(metadata(value)), "gpt-6.1-sol")
+                self.assertEqual(parser(metadata(value)), "gpt-6.2-sol")
 
     def test_body_examples_do_not_override_direct_metadata(self):
         document = metadata() + (
             "```yaml\nlatestModelInfo:\n  model: gpt-old-example\n```\n"
         )
-        self.assertEqual(self.helper("parse_openai_model")(document), "gpt-6.1-sol")
+        self.assertEqual(self.helper("parse_openai_model")(document), "gpt-6.2-sol")
 
     def test_nested_example_is_not_selected_over_direct_model(self):
         document = (
             "---\nlatestModelInfo:\n  example:\n    model: gpt-old-example\n"
-            "  model: gpt-6.1-sol\n---\n"
+            "  model: gpt-6.2-sol\n---\n"
         )
         try:
             model = self.helper("parse_openai_model")(document)
         except ValueError:
             return  # Rejecting unsupported nested structure is also fail-closed.
-        self.assertEqual(model, "gpt-6.1-sol")
+        self.assertEqual(model, "gpt-6.2-sol")
 
     def test_rejects_ambiguous_or_nonstructured_metadata(self):
         cases = {
@@ -1191,19 +1191,43 @@ class ProviderControlTests(RunnerCase):
 class FixedDefaultsTests(RunnerCase):
     def test_defaults_match_latest_human_authorization(self):
         self.assertEqual(self.runner.DEFAULT_CLAUDE_MODEL, "claude-opus-5-5")
-        self.assertEqual(getattr(self.runner, "DEFAULT_CODEX_MODEL", None), "gpt-6.1-sol")
+        self.assertEqual(getattr(self.runner, "DEFAULT_CODEX_MODEL", None), "gpt-6.2-sol")
+
+    def test_default_time_limits_are_doubled(self):
+        self.assertEqual(self.runner.CHECKPOINT_DEADLINE, 1800)
+        self.assertEqual(self.runner.CLAUDE_REPORT_DEADLINE, 600)
+        self.assertEqual(self.runner.CLAUDE_MAX_CONSECUTIVE_MISSES, 5)
+        self.assertEqual(self.runner.CLAUDE_TURN_TIMEOUT, 3600)
+        self.assertEqual(self.runner.CODEX_TIMEOUT, 3600)
+        self.assertEqual(self.runner.CLAUDE_RECOVERY_TIMEOUT, 600)
+        self.assertEqual(self.helper("CheckpointMonitor")().interval, 1800)
+
+    def test_prompts_state_configured_intervals(self):
+        build = self.helper("build_prompt")
+        prompt = build("Claude", "Codex", "Check the claim.", [], True)
+        self.assertIn("every 10 minutes", prompt)
+        self.assertIn("at least every 30 minutes of active work", prompt)
+        self.assertNotIn("15 minutes", prompt)
+        self.assertNotIn("five-minute", prompt)
+        with mock.patch.object(self.runner, "CHECKPOINT_DEADLINE", 90), \
+                mock.patch.object(self.runner, "CLAUDE_REPORT_DEADLINE", 45), \
+                mock.patch.object(self.runner, "SUBAGENTS", 2):
+            prompt = build("Codex", "Claude", "Check the claim.", [], True)
+        self.assertIn("every 45 seconds", prompt)
+        self.assertIn("at least every 90 seconds of active work", prompt)
+        self.assertIn("checkpoint deadline (90 seconds)", prompt)
 
     def test_default_resolution_is_fixed_xhigh_without_documentation_fetch(self):
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(self.runner, "CLAUDE_MODEL", "claude-opus-5-5"), \
-                mock.patch.object(self.runner, "CODEX_MODEL", "gpt-6.1-sol"), \
+                mock.patch.object(self.runner, "CODEX_MODEL", "gpt-6.2-sol"), \
                 mock.patch.object(self.runner, "CLAUDE_EFFORT", "xhigh"), \
                 mock.patch.object(self.runner, "CODEX_REASONING_EFFORT", "xhigh"), \
                 mock.patch.object(self.runner, "read_model_doc",
                                   side_effect=AssertionError("default discovery is forbidden")):
             selection = self.helper("resolve_models")()
         for provider, expected in (("claude", "claude-opus-5-5"),
-                                   ("openai", "gpt-6.1-sol")):
+                                   ("openai", "gpt-6.2-sol")):
             with self.subTest(provider=provider):
                 selected = selection["models"][provider]
                 self.assertEqual(selected["model"], expected)
@@ -1221,7 +1245,7 @@ class FixedDefaultsTests(RunnerCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             exec(compile(RUNNER.read_bytes(), str(RUNNER), "exec"), module.__dict__)
         self.assertEqual(module.CLAUDE_MODEL, "claude-opus-5-5")
-        self.assertEqual(module.CODEX_MODEL, "gpt-6.1-sol")
+        self.assertEqual(module.CODEX_MODEL, "gpt-6.2-sol")
         self.assertEqual(module.CLAUDE_EFFORT, "xhigh")
         self.assertEqual(module.CODEX_REASONING_EFFORT, "xhigh")
 
@@ -1275,7 +1299,7 @@ class SymmetricProtocolTests(RunnerCase):
                     "models": {
                         "claude": {"model": "claude-opus-5-5", "effort": "xhigh",
                                    "source": "fixed skill default"},
-                        "openai": {"model": "gpt-6.1-sol", "effort": "xhigh",
+                        "openai": {"model": "gpt-6.2-sol", "effort": "xhigh",
                                    "source": "fixed skill default"},
                     },
                 }
