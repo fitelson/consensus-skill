@@ -801,7 +801,25 @@ class ReportValidationTests(RunnerCase):
                                    synthesis=True)
 
 
+    def test_normalization_tolerates_only_leading_blank_lines_and_crlf(self):
+        normalize = self.helper("normalize_report")
+        self.assertEqual(normalize("\n \t\n" + report().replace("\n", "\r\n")), report())
+        self.assert_report_valid(normalize("\r\n\r\n" + report()))
+        # An indented checkpoint line and padded verdicts stay invalid.
+        self.assert_report_invalid(normalize("  " + report()))
+        self.assert_report_invalid(normalize(report() + " "))
+        self.assert_report_invalid(normalize(" " + report().replace("VERDICT", " VERDICT")))
+
+
 class TerminalStreamTests(RunnerCase):
+    def test_unicode_line_separators_inside_a_report_do_not_split_events(self):
+        text = report(body="first\u2028second\u2029third\x85fourth")
+        views, _observer, _monitor, _callback = self.claude_views(
+            [assistant_event(text), terminal_event(result=text)])
+        for index, stream in enumerate(views):
+            with self.subTest(view=index):
+                self.assertEqual(self.helper("claude_answer")(stream), ("", text))
+
     def claude_views(self, events):
         monitor, checkpoint_report = mock.Mock(), mock.Mock()
         observer = self.helper("stream_observer")(
@@ -1127,6 +1145,47 @@ class CodexSessionTests(RunnerCase):
         self.assertEqual(session, {"id": self.ORIGINAL_ID})
 
 
+class CodexErrorEventTests(RunnerCase):
+    SESSION = "11111111-1111-4111-8111-111111111111"
+    STARTED = {"type": "thread.started", "thread_id": SESSION}
+    MESSAGE = {"type": "item.completed", "item": {"type": "agent_message", "text": report()}}
+    RETRY = {"type": "error", "message": "Reconnecting... 1/5"}
+
+    def run_events(self, events, *, raw):
+        stream = "\n".join(json.dumps(event) for event in events) + "\n"
+
+        def completed_stream(command, _environment, _timeout, **kwargs):
+            Path(command[command.index("-o") + 1]).write_text(report(), encoding="utf-8")
+            kwargs["text_observer"]("stdout", stream)
+            return 0, (stream if raw else ""), ""
+
+        with mock.patch.object(self.runner, "_run_streaming", side_effect=completed_stream):
+            return self.helper("run_codex")("offline fixture", session={}, timeout=1)
+
+    def test_retried_error_does_not_fail_a_turn_that_then_completes(self):
+        events = [self.STARTED, self.RETRY, self.MESSAGE, {"type": "turn.completed"}]
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.run_events(events, raw=raw), report())
+
+    def test_error_without_a_later_completion_is_terminal(self):
+        for events in (
+            [self.STARTED, self.MESSAGE, self.RETRY],
+            [self.STARTED, self.MESSAGE, {"type": "turn.completed"}, self.RETRY],
+        ):
+            for raw in (False, True):
+                with self.subTest(events=len(events), raw=raw):
+                    with self.assertRaisesRegex(RuntimeError, "terminal failure|no successful"):
+                        self.run_events(events, raw=raw)
+
+    def test_turn_failed_is_terminal_even_if_a_completion_follows(self):
+        events = [self.STARTED, self.MESSAGE, {"type": "turn.failed"}, {"type": "turn.completed"}]
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(RuntimeError, "terminal failure"):
+                    self.run_events(events, raw=raw)
+
+
 class ProviderControlTests(RunnerCase):
     def test_claude_always_disables_background_and_denies_agents_only_at_zero(self):
         for subagents in (0, 2):
@@ -1201,6 +1260,17 @@ class FixedDefaultsTests(RunnerCase):
         self.assertEqual(self.runner.CODEX_TIMEOUT, 3600)
         self.assertEqual(self.runner.CLAUDE_RECOVERY_TIMEOUT, 600)
         self.assertEqual(self.helper("CheckpointMonitor")().interval, 1800)
+
+    def test_effort_override_is_recorded_separately_from_model_provenance(self):
+        with mock.patch.dict(os.environ, {"CONSENSUS_CODEX_REASONING_EFFORT": "low"}, clear=True), \
+                mock.patch.object(self.runner, "CLAUDE_MODEL", "claude-opus-5-5"), \
+                mock.patch.object(self.runner, "CODEX_MODEL", "gpt-6.2-sol"), \
+                mock.patch.object(self.runner, "CLAUDE_EFFORT", "xhigh"), \
+                mock.patch.object(self.runner, "CODEX_REASONING_EFFORT", "low"):
+            models = self.helper("resolve_models")()["models"]
+        self.assertEqual(models["openai"]["source"], "skill default: gpt-6.2-sol")
+        self.assertEqual(models["openai"]["effort_source"], "explicit CONSENSUS effort override")
+        self.assertEqual(models["claude"]["effort_source"], "skill default: xhigh")
 
     def test_prompts_state_configured_intervals(self):
         build = self.helper("build_prompt")
@@ -1286,6 +1356,60 @@ class SymmetricProtocolTests(RunnerCase):
                 self.assertIn("NONE", prompt)
                 self.assertNotIn("Claude checkpoint format:", prompt)
 
+    def test_resumed_prompt_sends_only_new_turns_and_no_documents(self):
+        build = self.helper("build_prompt")
+        turns = [{"who": "Claude", "text": "CLAUDE-ONE"}, {"who": "Codex", "text": "CODEX-ONE"},
+                 {"who": "Claude", "text": "CLAUDE-TWO"}]
+        context = "REFERENCE DOCUMENT(S) UNDER DISCUSSION\nDOCUMENT-BODY\n\n"
+        first = build("Codex", "Claude", "Q?", turns[:1], False, context)
+        self.assertIn("DOCUMENT-BODY", first)
+        self.assertIn("CLAUDE-ONE", first)
+        resumed = build("Codex", "Claude", "Q?", turns, False, context, resumed=True,
+                        context_paths=("/abs/paper.txt",))
+        for absent in ("DOCUMENT-BODY", "CLAUDE-ONE", "CODEX-ONE"):
+            self.assertNotIn(absent, resumed)
+        for present in ("CLAUDE-TWO", "/abs/paper.txt", "Q?", "VERDICT: AGREE",
+                        "write longer material to a project file"):
+            self.assertIn(present, resumed)
+        for field in FIELDS:
+            self.assertIn(field + ":", resumed)
+
+    def test_recovery_prompt_withdraws_subagents_tools_and_new_files(self):
+        build = self.helper("build_prompt")
+        with mock.patch.object(self.runner, "SUBAGENTS", 2):
+            research = build("Claude", "Codex", "Q?", [], True)
+            recovery = build("Claude", "Codex", "Q?", [{"who": "Codex", "text": "PEER-TEXT"}],
+                             False, "DOCUMENT-BODY", recovery=True,
+                             context_paths=("/abs/paper.txt",))
+        self.assertIn("- Sub-agents:", research)
+        self.assertIn("write longer material to a project file", research)
+        for absent in ("- Sub-agents:", "to a project file", "All ordinary tools remain allowed",
+                       "DOCUMENT-BODY", "PEER-TEXT", "/abs/paper.txt", "Re-read"):
+            self.assertNotIn(absent, recovery)
+        for present in ("EXTERNAL RECOVERY TRANCHE", "do not create new files",
+                        "delegate your role to a sub-agent", "invoke no tools", "Q?"):
+            self.assertIn(present, recovery)
+        for field in FIELDS:
+            self.assertIn(field + ":", recovery)
+
+    def test_synthesis_prompts_show_the_literal_checkpoint_block(self):
+        for name, recovery in (("SYNTH", False), ("SYNTH_RECOVERY", True)):
+            with self.subTest(prompt=name):
+                prompt = getattr(self.runner, name).format(
+                    question="Q?", transcript="TRANSCRIPT-BODY", context="",
+                    report_max_tokens=40000, tools=self.runner.SYNTH_TOOLS[recovery],
+                    long_material=self.runner.SYNTH_LONG_MATERIAL[recovery])
+                self.assertIn("\nCHECKPOINT\n", prompt)
+                self.assertIn("\nEND CHECKPOINT\n", prompt)
+                for field in FIELDS:
+                    self.assertIn("\n" + field + ": ", prompt)
+                self.assertIn("FINAL AGREED ANSWER:", prompt)
+                self.assertTrue(prompt.endswith("VERDICT: AGREE alone on the last line."))
+                self.assertEqual("TRANSCRIPT-BODY" in prompt, not recovery)
+                self.assertEqual("in a project file" in prompt, not recovery)
+                self.assertEqual("do not create new files" in prompt, recovery)
+                self.assertEqual("invoke no tools" in prompt, recovery)
+
     def test_missing_checkpoint_cannot_converge_for_either_participant(self):
         for missing in ("Claude", "Codex"):
             with self.subTest(model=missing):
@@ -1358,6 +1482,27 @@ class CheckpointMonitorTests(RunnerCase):
         monitor = self.helper("CheckpointMonitor")(interval=900)
         monitor.tick()
         return monitor
+
+    def test_default_interval_follows_the_configured_deadline(self):
+        with mock.patch.object(self.runner, "CHECKPOINT_DEADLINE", 77):
+            self.assertEqual(self.helper("CheckpointMonitor")().interval, 77)
+
+    def test_reserve_guarantees_a_recovery_window_but_keeps_the_miss_count(self):
+        monitor = self.helper("CheckpointMonitor")(interval=100)
+        monitor.tick(0)
+        monitor.tick(190)
+        self.assertEqual(monitor.misses, 1)  # ten seconds left before the second miss
+        monitor.reserve(60)
+        monitor.tick(249)
+        self.assertEqual(monitor.misses, 1)
+        with self.assertRaises(RuntimeError):
+            monitor.tick(251)
+        monitor.reserve(1000)  # a latched stop is never reopened
+        with self.assertRaises(RuntimeError):
+            monitor.tick(252)
+        fresh = self.helper("CheckpointMonitor")(interval=100)
+        fresh.reserve(10)  # never shortens the time already available
+        self.assertEqual(fresh.remaining, 100)
 
     def test_one_missed_deadline_is_not_terminal(self):
         clock = [0.0]
@@ -1509,6 +1654,27 @@ class ShutdownLatchTests(RunnerCase):
         self.assertEqual(calls, [], "cleanup must not run the interrupting handler")
         self.assertTrue(self.runner.shutdown_requested())
         self.assertIs(signal.getsignal(signal.SIGTERM), original)
+
+    def test_inherited_ignored_signals_stay_ignored(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
+        self.helper("install_shutdown_handlers")()
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGTERM), self.runner._latch_shutdown)
+        with self.helper("deferred_interrupts")():
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(0.05)
+        self.assertFalse(self.runner.shutdown_requested())
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+    def test_provider_exit_error_carries_a_bounded_stderr_tail(self):
+        exit_error = self.helper("provider_exit_error")
+        error = str(exit_error("claude", 1, "x" * 5000 + "\nerror: model is not available\n"))
+        self.assertTrue(error.startswith("claude exited with status 1: "))
+        self.assertTrue(error.endswith("error: model is not available"))
+        self.assertLess(len(error), 400)
+        self.assertEqual(str(exit_error("codex", 2)), "codex exited with status 2")
+        self.assertNotIn("detail", str(exit_error("claude", -signal.SIGTERM, "detail")))
 
     def test_streaming_refuses_to_spawn_after_stop(self):
         # setUp turns any Popen into an AssertionError, so reaching it fails.

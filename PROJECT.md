@@ -44,17 +44,21 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    participant work. Track ACTIVE time across tranches, including report-only
    recovery; exclude only peer waits/idle time. Recovery has the same six-field
    requirement. Stop after two consecutive missed semantic deadlines. Stream
-   traffic does not satisfy or reset this rule.
+   traffic does not satisfy or reset this rule. A recovery call is granted at
+   least its own timeout before the next deadline, keeping the miss count.
 5. Independently check stream activity every 600 seconds by default. Five
    consecutive silent intervals cut off the live call; activity resets only
    that silence counter.
 6. Cap every live research or synthesis call for either participant at 3600
    seconds by default, without resetting on activity. `--claude-turn-timeout`
    remains the compatibility option for the common cap; `--codex-timeout`
-   defaults to 3600, must be positive, and cannot exceed the common cap.
+   defaults to the common cap, must be positive, and cannot exceed it. Once a
+   provider has exited, a deadline that passes while its output is still being
+   read does not discard that output.
 7. Use bounded same-session report recovery, at most 600 seconds by default,
    without new research or tool use. Claude recovery disables thinking.
-   Transport failure is not a semantic `DISAGREE` verdict.
+   Transport failure is not a semantic `DISAGREE` verdict. Recovery prompts
+   resend no documents or transcript and grant no sub-agents or new files.
 8. Validate one coherent completed report: its final complete six-field
    `CHECKPOINT`, a nonempty answer, and a final-line `VERDICT: AGREE` or
    `VERDICT: DISAGREE`, literally with no case or surrounding-space
@@ -289,3 +293,54 @@ checkpoint intervals instead of hard-coded "five-minute" and "15 minutes".
 Explicit flags and `CONSENSUS_*` overrides are unchanged; machine/app
 settings were not modified. New hardening regressions pin the doubled defaults
 and the prompt interval text.
+
+December 1, 2026 whole-repository code review and fixes, at the maintainer's
+request. Two independent review passes (Fable 5.2 and Opus 5.5) produced 21
+findings. All are addressed except the two noted at the end.
+
+Runner fixes:
+- Cleanup no longer raises when the provider has exited but is not yet reaped
+  (EPERM from `killpg` on macOS). That error used to replace the real one,
+  skip the tail drain and journal close, and abort instead of recovering.
+- Unicode line separators inside a report no longer split the retained event
+  record, which had rejected valid Claude reports.
+- `--context` files are read and decoded as UTF-8 before any artifact is
+  reserved or cleared. A mistyped path used to leave five empty files, or with
+  `--overwrite` empty the previous transcript and logs.
+- A recovery call is granted its own timeout before the next semantic
+  deadline. A turn cut at the cap used to lose its recovery to a deadline
+  inherited from the capped call.
+- After a provider exits, the monitors stop at its exit time, so a cap or
+  semantic deadline passing during cleanup cannot discard queued output.
+- Signals the caller ignores (`nohup`, background jobs) stay ignored.
+- A Codex `error` event is terminal only without a later `turn.completed`.
+- A session's first call carries the documents and whole debate; resumed calls
+  send only new turns. Recovery prompts carry neither and withdraw sub-agents,
+  tools, and new-file creation. Synthesis recovery does the same.
+- The synthesis prompt shows the literal checkpoint block.
+- `--codex-timeout` defaults to the common cap.
+- The fallback agreed answer, and `--no-synthesize`, publish both final
+  agreeing reports.
+- A failed CLI exit logs a bounded stderr tail.
+- Blank lines before the checkpoint and CRLF endings are tolerated.
+- The manifest records effort provenance separately (`effort_source`).
+- Synthesis recovery logs stream-silence intervals.
+- `CheckpointMonitor` resolves its default interval at construction.
+- Exhausting the aggregate `--think` budget is written to the progress log.
+
+Test fixes: the observer-overflow lifecycle test no longer reaps the provider
+itself, which had hidden the EPERM bug. The `--subagents -1` check now runs with
+fake CLIs, a temporary directory, and a timeout. A vacuous silence assertion was
+replaced. Each runner fix has an offline regression, and each new regression
+was confirmed to fail against the previous runner.
+
+Not changed, for the maintainer to decide:
+- The Codex `error` rule above is from reading the stream format. It has not
+  been checked against a live reconnect trace.
+- Claude thinking stays 7,000 tokens per call from a 42,000 aggregate. From the
+  seventh Claude call on, thinking is disabled; that is now logged but not
+  changed. The maintainer's global instructions describe 42,000 per turn.
+
+Offline gate: main suite, 131 hardening tests, and 30 lifecycle tests passed,
+with skill metadata, compilation, and whitespace checks. No live provider was
+called.

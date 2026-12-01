@@ -413,7 +413,8 @@ def worker(action):
             if not wait_for_file(root / "writer-completed", None, deadline) \
                     or not readers_finished.wait(max(0, deadline - time.monotonic())):
                 raise AssertionError("writer burst was not fully retained before observer failure")
-            owned_processes[0].wait(timeout=max(0.01, deadline - time.monotonic()))
+            # Do not reap the provider here: the runner's own cleanup must cope
+            # with an exited, not-yet-reaped leader (EPERM from killpg on macOS).
             stats["burst_retained_before_failure"] = True
         try:
             observer(stream, text)
@@ -909,6 +910,74 @@ class LifecycleTests(unittest.TestCase):
 
     def test_both_providers_resume_same_sessions_after_eof_timeout(self):
         self.assert_stable_sessions("cap-recovery")
+
+
+class ExitedProviderTests(unittest.TestCase):
+    """In-process regressions for cleanup and output after the provider exits."""
+
+    BURST = "x" * 400000 + "\nFINAL-REPORT\n"
+
+    def setUp(self):
+        self.runner = load_runner()
+        temporary = tempfile.TemporaryDirectory(prefix="consensus-exited-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def stream(self, timeout, *, cleanup_delay, monitor=None):
+        """Run a provider that writes a burst and exits, with a slow group cleanup."""
+        script = ("import sys; sys.stdout.write('x' * 400000 + '\\nFINAL-REPORT\\n'); "
+                  "sys.stdout.flush()")
+        original = self.runner._terminate_process_group
+        real_fsync = os.fsync
+
+        def slow_cleanup(proc, pgid, calls=[]):
+            if not calls:  # only the leader-exit cleanup, not the final one
+                time.sleep(cleanup_delay)
+            calls.append(pgid)
+            original(proc, pgid)
+
+        def slow_fsync(descriptor):
+            # Keep several chunks queued when the provider's exit is observed.
+            time.sleep(0.05)
+            return real_fsync(descriptor)
+
+        with mock.patch.object(self.runner, "_terminate_process_group", slow_cleanup), \
+                mock.patch.object(os, "fsync", slow_fsync):
+            return self.runner._run_streaming(
+                [sys.executable, "-c", script], dict(os.environ), timeout,
+                stream_journal=self.root / "journal.jsonl", semantic_monitor=monitor,
+            )
+
+    def test_cleanup_tolerates_an_exited_unreaped_leader(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE,
+                                start_new_session=True)
+        self.addCleanup(proc.stdout.close)
+        proc.stdout.read()  # EOF: the child has closed its output and is exiting
+        time.sleep(0.3)     # ... and is now exited but not yet reaped
+        self.runner._terminate_group(proc, proc.pid)  # macOS: killpg raises EPERM here
+        self.assertEqual(proc.returncode, 0)
+
+    def test_output_written_before_exit_survives_a_cap_that_passes_during_cleanup(self):
+        code, stdout, _ = self.stream(1.0, cleanup_delay=1.3)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, self.BURST)
+
+    def test_semantic_deadlines_stop_counting_once_the_provider_has_exited(self):
+        monitor = self.runner.CheckpointMonitor(interval=1.0)
+        code, stdout, _ = self.stream(30, cleanup_delay=2.3, monitor=monitor)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, self.BURST)
+        self.assertLess(monitor.misses, 2)
+        self.assertFalse(monitor.failed)
+
+    def test_stderr_tail_is_returned_when_output_is_not_captured(self):
+        script = "import sys; sys.stderr.write('y' * 5000 + 'error: bad model\\n'); sys.exit(3)"
+        code, stdout, stderr = self.runner._run_streaming(
+            [sys.executable, "-c", script], dict(os.environ), 30, capture_output=False,
+        )
+        self.assertEqual((code, stdout), (3, ""))
+        self.assertTrue(stderr.endswith("error: bad model\n"))
+        self.assertLessEqual(len(stderr), self.runner.STDERR_TAIL_CHARS)
 
 
 if __name__ == "__main__":

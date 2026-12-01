@@ -85,6 +85,10 @@ if call_log:
             "background_disabled": os.environ.get("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"),
             "subagent_rule": "- Sub-agents:" in prompt,
             "forbids_subagents": "delegate your role to a sub-agent" in prompt,
+            "recovery_prompt": "EXTERNAL RECOVERY TRANCHE" in prompt,
+            "creates_files": "write longer material to a project file" in prompt
+                             or "longer supporting material in a project file" in prompt,
+            "checkpoint_template": "END CHECKPOINT" in prompt,
         }) + "\n")
 
 if is_synthesis and mode == "synthesis_success":
@@ -95,6 +99,11 @@ elif is_synthesis and mode == "synthesis_recover" and not recovery:
     time.sleep(20)
 elif is_synthesis and mode == "synthesis_recover" and recovery:
     plain("Mock synthesis recovered.")
+elif is_synthesis and mode == "synthesis_slow_recover" and not recovery:
+    time.sleep(20)
+elif is_synthesis and mode == "synthesis_slow_recover" and recovery:
+    time.sleep(1.6)  # silent for longer than one stream-activity interval
+    plain("Mock synthesis recovered slowly.")
 elif is_synthesis and mode == "synthesis_fail":
     raise SystemExit(3)
 elif is_synthesis and mode == "synthesis_dissent":
@@ -103,6 +112,35 @@ elif mode == "oversize" and not recovery:
     answer("AGREE", "long supporting material " * 2500)
 elif mode == "timeout_recover" and not recovery:
     time.sleep(20)
+elif mode == "cap_then_recover" and not recovery:
+    # One early checkpoint, then stream noise until the live-call cap. The delay
+    # keeps the second semantic deadline clear of the cap and inside recovery.
+    time.sleep(0.7)
+    early = ("CHECKPOINT\nelapsed: 1s\ntentative_verdict: testing\n"
+             "new_results: NEW: early plan\ncurrent_obstruction: none\n"
+             "next_bounded_step: continue\ntoken_cost: unavailable\nEND CHECKPOINT")
+    print(json.dumps({"type": "assistant",
+        "message": {"content": [{"type": "text", "text": early}]}}), flush=True)
+    for n in range(300):
+        print(json.dumps({"type": "system", "subtype": "status", "n": n}), flush=True)
+        time.sleep(0.1)
+elif mode == "cap_then_recover" and recovery:
+    time.sleep(1.5)  # longer than the semantic time left over from the capped call
+    answer("AGREE", "recovered after the cap")
+elif mode == "cli_rejects":
+    print("error: model mock-model is not available on this account", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+elif mode in {"line_separators", "leading_blank"}:
+    report = ("CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+              "new_results: NEW: quoted passage checked\ncurrent_obstruction: none\n"
+              "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+              "Quoted passage: first\u2028second\u2029third\x85fourth.\nVERDICT: AGREE")
+    if mode == "leading_blank":
+        report = "\n \n" + report.replace("\n", "\r\n")
+    print(json.dumps({"type": "assistant",
+        "message": {"content": [{"type": "text", "text": report}]}}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": report}), flush=True)
 elif mode == "activity_deadline" and not recovery:
     for n in range(100):
         print(json.dumps({"type": "system", "subtype": "status", "n": n}), flush=True)
@@ -195,6 +233,8 @@ if call_log:
             "argv": sys.argv[1:],
             "prompt_length": len(prompt),
             "subagent_rule": "- Sub-agents:" in prompt,
+            "recovery": "EXTERNAL RECOVERY TRANCHE" in prompt,
+            "creates_files": "write longer material to a project file" in prompt,
         }) + "\n")
 pid_file = os.environ.get("FAKE_CODEX_PID_FILE")
 if pid_file:
@@ -230,7 +270,12 @@ with open(out, "w", encoding="utf-8") as handle:
         report = "I endorse the answer.\nVERDICT: AGREE\n"
     if mode == "oversize_once" and "resume" not in sys.argv:
         report = report.replace("Mock Codex report.", "x" * 50000)
+    if mode == "line_separators":
+        report = report.replace("Mock Codex report.", "Mock Codex report: a\u2028b\u2029c\x85d.")
     handle.write(report)
+if mode == "retried_error":
+    # Codex reports a retried stream reconnect as a top-level error event.
+    print(json.dumps({"type": "error", "message": "Reconnecting... 1/5"}), flush=True)
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": report}}), flush=True)
 print(json.dumps({"type": "turn.completed"}), flush=True)
 '''
@@ -361,6 +406,7 @@ def main():
         assert protocol["model_selection"]["models"]["claude"] == {
             "model": "claude-opus-5-5", "effort": "xhigh",
             "source": "skill default: claude-opus-5-5",
+            "effort_source": "skill default: xhigh",
         }
 
         resolver_env = dict(os.environ)
@@ -381,8 +427,9 @@ def main():
         assert json.loads(default_claude.stdout)["models"]["claude"] == {
             "model": "claude-opus-5-5", "effort": "xhigh",
             "source": "skill default: claude-opus-5-5",
+            "effort_source": "skill default: xhigh",
         }
-        # Malformed documentation must fail before either participant starts.
+        # Malformed documentation is never consulted, so resolution still succeeds.
         malformed = root / "malformed-docs"
         malformed.mkdir()
         (malformed / "openai.md").write_text("Historical mention: gpt-5.5\n")
@@ -396,6 +443,15 @@ def main():
         pinned = subprocess.run([str(RUNNER), "--resolve-models"],
                                 env=resolver_env, capture_output=True, text=True, check=True)
         assert json.loads(pinned.stdout)["models"]["claude"]["model"] == "pinned-claude"
+        # An effort-only override is recorded as an override, not as a default.
+        effort_env = dict(resolver_env, CONSENSUS_CLAUDE_EFFORT="low")
+        effort_env.pop("CONSENSUS_CLAUDE_MODEL")
+        effort_only = json.loads(subprocess.run(
+            [str(RUNNER), "--resolve-models"], env=effort_env, capture_output=True,
+            text=True, check=True).stdout)["models"]["claude"]
+        assert effort_only["effort"] == "low"
+        assert effort_only["source"] == "skill default: claude-opus-5-5"
+        assert effort_only["effort_source"] == "explicit CONSENSUS effort override"
         symbols = runpy.run_path(str(RUNNER))
         for bad in (
             "## Compare models\n| Description | Fast |\n| Claude API ID | claude-cheap |\n",
@@ -480,7 +536,15 @@ def main():
         )
         assert sub_recovery.count("recovery: yes") >= 2
         claude_calls = [json.loads(line) for line in claude_log.read_text().splitlines()]
-        codex_calls = [json.loads(line)["argv"] for line in codex_log.read_text().splitlines()]
+        codex_records = [json.loads(line) for line in codex_log.read_text().splitlines()]
+        codex_calls = [record["argv"] for record in codex_records]
+        # The recovery prompt itself withdraws sub-agents and new-file creation.
+        assert claude_calls[0]["subagent_rule"] and claude_calls[0]["creates_files"]
+        assert claude_calls[1]["recovery_prompt"] and claude_calls[1]["forbids_subagents"]
+        assert not claude_calls[1]["subagent_rule"] and not claude_calls[1]["creates_files"]
+        assert codex_records[0]["subagent_rule"] and codex_records[0]["creates_files"]
+        assert codex_records[1]["recovery"]
+        assert not codex_records[1]["subagent_rule"] and not codex_records[1]["creates_files"]
         assert claude_calls[0]["background_disabled"] == "1"
         assert claude_calls[1]["background_disabled"] == "1"
         assert claude_calls[1]["argv"][claude_calls[1]["argv"].index("--disallowedTools") + 1] == "Agent,Task"
@@ -531,9 +595,17 @@ def main():
         assert synth[0]["argv"][synth[0]["argv"].index("--disallowedTools") + 1] == "Agent,Task"
         assert not synth[0]["subagent_rule"]
 
+        # Fake CLIs, a temporary directory, and a timeout: a regression in this
+        # argument check must fail here, never start a live debate.
+        offline_env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""))
         rejected = subprocess.run([str(RUNNER), "--subagents", "-1", "--no-save", "q"],
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, env=offline_env,
+                                  cwd=root, timeout=30)
         assert rejected.returncode == 2 and "nonnegative" in rejected.stderr
+        rejected = subprocess.run([str(RUNNER), "--codex-timeout", "0", "--no-save", "q"],
+                                  capture_output=True, text=True, env=offline_env,
+                                  cwd=root, timeout=30)
+        assert rejected.returncode == 2 and "positive" in rejected.stderr
         mixed = "\n".join(json.dumps(event) for event in (
             {"type": "assistant", "message": {"content": [{"type": "text", "text": "parent"}]}},
             {"type": "assistant", "parent_tool_use_id": "offline-agent",
@@ -591,7 +663,8 @@ def main():
 
         activity, rows, _ = run_case(root, fake_bin, "activity", "activity")
         assert "stream activity observed" in activity
-        assert "terminated after five silent intervals" not in activity
+        assert "five consecutive silent intervals" not in activity
+        assert "silent 5/5" not in activity and "invalid report" not in activity
         assert len(rows) > 2
 
         codex_activity, _, _ = run_case(
@@ -630,6 +703,9 @@ def main():
         )
         assert "Claude synthesis completed" in synth_progress
         assert "Mock synthesis success." in synth_transcript
+        synth_call = next(json.loads(line) for line in call_log.read_text().splitlines()
+                          if json.loads(line)["synthesis"])
+        assert synth_call["checkpoint_template"] and synth_call["creates_files"]
 
         call_log.write_text("", encoding="utf-8")
         recovered_progress, _, recovered_transcript = run_case(
@@ -649,6 +725,9 @@ def main():
         first_args, recovered_args = synth_calls[0]["argv"], synth_calls[1]["argv"]
         session_id = first_args[first_args.index("--session-id") + 1]
         assert recovered_args[recovered_args.index("--resume") + 1] == session_id
+        # Synthesis recovery resends neither the debate nor permission to write files.
+        assert synth_calls[1]["checkpoint_template"] and not synth_calls[1]["creates_files"]
+        assert synth_calls[1]["prompt_length"] < synth_calls[0]["prompt_length"]
 
         failed_progress, _, failed_transcript = run_case(
             root,
@@ -658,7 +737,12 @@ def main():
             synthesize=True,
         )
         assert "synthesis recovery failed" in failed_progress
-        assert "Mock Codex report." in failed_transcript
+        agreed_body = failed_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        assert "Claude (agreed):" in agreed_body and "Mock Claude report." in agreed_body
+        assert "Codex (agreed):" in agreed_body and "Mock Codex report." in agreed_body
+        _, _, plain_transcript = run_case(root, fake_bin, "no-synthesize-both-turns", "success")
+        agreed_body = plain_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        assert "Mock Claude report." in agreed_body and "Mock Codex report." in agreed_body
 
         dissent_progress, _, dissent_transcript = run_case(
             root, fake_bin, "synthesis-dissent", "synthesis_dissent", synthesize=True,
@@ -736,13 +820,118 @@ def main():
 
         large_context = root / "large-context.txt"
         large_context.write_text("x" * 1_200_000, encoding="utf-8")
-        _, _, _ = run_case(
+        claude_log = root / "large-context-claude.jsonl"
+        codex_log = root / "large-context-codex.jsonl"
+        run_case(
             root,
             fake_bin,
             "large-stdin-prompt",
-            "success",
+            "disagree",
+            max_rounds=3,
             extra_args=["--context", str(large_context)],
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(claude_log),
+                       "FAKE_CODEX_CALL_LOG": str(codex_log)},
         )
+        # Only a session's first call carries the documents and whole debate;
+        # resumed calls send what is new, so prompts do not grow each round.
+        for log in (claude_log, codex_log):
+            sizes = [json.loads(line)["prompt_length"] for line in log.read_text().splitlines()]
+            assert len(sizes) == 3 and sizes[0] > 1_200_000, sizes
+            assert all(size < 20_000 for size in sizes[1:]), sizes
+            assert abs(sizes[2] - sizes[1]) < 500, sizes
+
+        # A mistyped or undecodable --context file is rejected before any
+        # artifact is reserved or cleared.
+        previous = root / "context-guard.md"
+        previous_progress = root / "context-guard.progress.md"
+        previous.write_text("earlier transcript\n", encoding="utf-8")
+        previous_progress.write_text("earlier progress\n", encoding="utf-8")
+        binary_context = root / "binary-context.bin"
+        binary_context.write_bytes(b"\xff\xfe\x00not utf-8")
+        for bad_context in (root / "missing-context.txt", binary_context):
+            guarded = subprocess.run(
+                [str(RUNNER), "--overwrite", "--save", str(previous),
+                 "--progress", str(previous_progress), "--context", str(bad_context), "q"],
+                capture_output=True, text=True, env=offline_env, cwd=root, timeout=30)
+            assert guarded.returncode == 2 and "--context" in guarded.stderr, guarded.stderr
+            assert "Traceback" not in guarded.stderr
+            assert previous.read_text(encoding="utf-8") == "earlier transcript\n"
+            assert previous_progress.read_text(encoding="utf-8") == "earlier progress\n"
+            assert not Path(str(previous_progress) + ".protocol.json").exists()
+        fresh = root / "context-guard-fresh.md"
+        guarded = subprocess.run(
+            [str(RUNNER), "--save", str(fresh), "--context", str(root / "missing-context.txt"), "q"],
+            capture_output=True, text=True, env=offline_env, cwd=root, timeout=30)
+        assert guarded.returncode == 2 and not fresh.exists()
+        assert not Path(str(fresh) + ".progress.md").exists()
+
+        # Unicode line separators inside a report are not event boundaries.
+        separator_progress, _, separator_transcript = run_case(
+            root, fake_bin, "line-separators", "line_separators",
+            extra_env={"FAKE_CODEX_MODE": "line_separators"},
+        )
+        assert "invalid report" not in separator_progress
+        assert "CONSENSUS REACHED" in separator_transcript
+        assert "first\u2028second\u2029third\x85fourth" in separator_transcript
+        assert "a\u2028b\u2029c\x85d" in separator_transcript
+
+        # Blank lines before the checkpoint and CRLF endings are tolerated.
+        blank_progress, _, blank_transcript = run_case(root, fake_bin, "leading-blank", "leading_blank")
+        assert "invalid report" not in blank_progress and "CONSENSUS REACHED" in blank_transcript
+
+        # A retried Codex stream error does not fail a turn that then completes.
+        retried_progress, _, retried_transcript = run_case(
+            root, fake_bin, "codex-retried-error", "success",
+            extra_env={"FAKE_CODEX_MODE": "retried_error"},
+        )
+        assert "invalid report" not in retried_progress and "CONSENSUS REACHED" in retried_transcript
+
+        # A turn cut off at the live-call cap keeps its whole bounded recovery,
+        # even when a semantic deadline inherited from that call falls inside it.
+        capped_progress, _, capped_transcript = run_case(
+            root, fake_bin, "cap-keeps-recovery", "cap_then_recover",
+            extra_args=["--checkpoint-deadline", "2", "--claude-turn-timeout", "4",
+                        "--claude-recovery-timeout", "6"],
+        )
+        assert "Claude semantic checkpoint deadline missed" in capped_progress
+        assert "hard deadline exceeded after 4s" in capped_progress
+        assert "consecutive_misses: 2/2" not in capped_progress, capped_progress
+        assert "CONSENSUS REACHED" in capped_transcript
+        assert "recovered after the cap" in capped_transcript
+
+        # The CLI's own stderr explains a failed exit in the progress log.
+        rejected_progress, _, _ = run_case(
+            root, fake_bin, "cli-rejects", "cli_rejects", expected_code=1,
+        )
+        assert "claude exited with status 1: error: model mock-model is not available" \
+            in rejected_progress, rejected_progress
+
+        # Raising the common live-call cap raises Codex's cap too.
+        run_case(root, fake_bin, "common-cap", "success",
+                 extra_args=["--claude-turn-timeout", "7200"])
+        caps = json.loads((root / "common-cap.progress.md.protocol.json").read_text())
+        assert caps["claude_turn_timeout_seconds"] == caps["codex_turn_timeout_seconds"] == 7200
+        run_case(root, fake_bin, "codex-cap", "success",
+                 extra_args=["--claude-turn-timeout", "7200", "--codex-timeout", "100"])
+        caps = json.loads((root / "codex-cap.progress.md.protocol.json").read_text())
+        assert caps["codex_turn_timeout_seconds"] == 100
+
+        # Using up the aggregate thinking budget is recorded, not silent.
+        exhausted_progress, _, _ = run_case(
+            root, fake_bin, "thinking-exhausted", "disagree", max_rounds=2,
+            extra_args=["--think", "7000"],
+        )
+        assert exhausted_progress.count("Claude thinking disabled for this call") == 1
+
+        # Stream silence during synthesis recovery is logged like every other phase.
+        slow_progress, _, slow_transcript = run_case(
+            root, fake_bin, "synthesis-slow-recovery", "synthesis_slow_recover",
+            synthesize=True,
+            extra_args=["--claude-turn-timeout", "2", "--claude-recovery-timeout", "6"],
+        )
+        assert "Mock synthesis recovered slowly." in slow_transcript
+        assert "stream activity interval silent" in slow_progress.split(
+            "Claude synthesis requires recovery", 1)[1]
 
         # Terminating the runner must reap the active model process group and
         # leave an INTERRUPTED transcript, even while the model is streaming.

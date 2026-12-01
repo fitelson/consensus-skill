@@ -141,7 +141,8 @@ truncate the answer. Failed compression does not make an overlong report valid.
 ## Important flags
 
 - `--max-rounds N`: maximum full Claude+Codex rounds; default 6.
-- `--context FILE`: include a text file in every turn; repeatable.
+- `--context FILE`: include a UTF-8 text file; repeatable. Each session gets it
+  in full once; resumed turns send only what is new.
 - `--subagents N`: up to N concurrent same-model sub-agents per participant
   research turn; default 0 (forbidden). Sub-agent time counts against the
   checkpoint and live-call clocks. See `references/OPERATIONS.md`.
@@ -159,12 +160,12 @@ truncate the answer. Failed compression does not make an overlong report valid.
   deadline; default 600; Claude recovery disables thinking.
 - `--claude-turn-timeout SECS`: common live-call cap compatibility option;
   default 3600 for both participants; activity never resets it.
-- `--codex-timeout SECS`: default 3600; positive only and capped by the common
+- `--codex-timeout SECS`: defaults to the common cap; positive only and capped by the common
   live-call limit. Zero is invalid.
 - `--save FILE`: atomic Markdown transcript path.
 - `--progress FILE`: fsynced Markdown event log path.
 - `--overwrite`: explicit existing-output reuse, never path collisions.
-- `--no-synthesize`: use the last agreed turn rather than a fresh synthesis.
+- `--no-synthesize`: use the two final agreeing turns rather than a fresh synthesis.
 
 ## Validation
 

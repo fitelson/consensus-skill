@@ -129,7 +129,8 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 - `--save FILE`: write the atomic Markdown transcript to `FILE`;
 - `--progress FILE`: write the fsynced human-readable event log to `FILE`;
 - `--max-rounds N`: maximum full Claude–Codex rounds; default 6;
-- `--context FILE`: include a text file in every turn; repeatable;
+- `--context FILE`: include a UTF-8 text file; repeatable. Each session gets it
+  in full once, and resumed turns send only what is new;
 - `--subagents N`: let each participant run up to N concurrent same-model
   sub-agents during research turns; default 0, which forbids them. Recovery,
   compression, and synthesis explicitly disable native delegation;
@@ -147,12 +148,12 @@ Run `consensus --help` for the complete CLI reference. Important options are:
   deadline; default 600; Claude recovery disables thinking;
 - `--claude-turn-timeout SECS`: compatibility name for the common non-resettable
   live research/synthesis call cap; default 3600 for both participants;
-- `--codex-timeout SECS`: Codex live-call deadline; default 3600, positive only,
+- `--codex-timeout SECS`: Codex live-call deadline; defaults to the common cap, positive only,
   capped by the common live-call limit; zero is invalid;
 - `--overwrite`: explicitly allow existing output reuse; never permits
   artifact collisions or unsafe symlink redirection;
 - `--first {claude,codex}`: opening participant; default Claude;
-- `--no-synthesize`: return the final agreed turn without a fresh synthesis;
+- `--no-synthesize`: return the two final agreeing turns without a fresh synthesis;
 - `--no-save`: do not write the Markdown transcript; the progress log, private
   journals for both participants, and protocol manifest are still written.
 

@@ -85,6 +85,18 @@ semantic deadlines and preserve the partial work. A live-call boundary is not
 a semantic checkpoint and does not reset accumulated semantic state. A
 checkpoint reports semantics; it does not certify the truth of claimed facts.
 
+A report-only recovery call is granted at least its own timeout before the
+next semantic deadline. The miss count is kept, and recovery still needs a
+valid six-field report. Without this, a deadline inherited from the cut-off
+call could stop the recovery seconds after it starts: the default cap equals
+two checkpoint intervals.
+
+Once a provider process has exited, its monitors stop at the exit time. A
+semantic deadline, silence interval, or call cap that passes only while the
+runner is still reading output the provider already wrote does not discard
+that output. Reading it stays bounded by the cap or 15 seconds after exit,
+whichever is later.
+
 ### Stream liveness
 
 The independent stream-activity interval defaults to 600 seconds. At each
@@ -102,8 +114,9 @@ refers to stream activity.
 Every live research or synthesis call for either participant is capped at 3600
 seconds by default, regardless of ongoing activity. The legacy
 `--claude-turn-timeout` option configures this common cap. `--codex-timeout`
-defaults to 3600, must be positive, and is capped by the common live-call limit;
-zero does not mean unlimited.
+defaults to the common cap, so raising the cap raises both. When given, it must
+be positive and is capped by the common live-call limit; zero does not mean
+unlimited.
 
 With defaults, five silent intervals (3000 seconds) or two missed semantic
 deadlines (3600 seconds of ACTIVE work) can stop a call before or together with
@@ -154,6 +167,17 @@ extraction. Canonical `NONE` and `NEW:` tokens are case-sensitive. A body made
 only of protocol controls is not substantive, including a second verdict line
 left over after stripping the final verdict. Substantive text may quote controls.
 
+Before validation the runner drops blank lines ahead of the checkpoint and
+converts CRLF line endings. Nothing else is normalized: an indented
+`CHECKPOINT` line or a padded verdict line is still rejected. Unicode line
+separators (U+2028, U+2029, U+0085) inside a report are ordinary text, not
+event boundaries.
+
+A Codex `error` event fails the turn only if no later `turn.completed`
+supersedes it, because Codex reports retried stream reconnects the same way.
+`turn.failed` is always terminal. This rule comes from reading the event
+stream format; it has not been checked against a live reconnect trace.
+
 The six fields also define live semantic checkpoints. A completed response must
 still pass report validation even if the stream was active throughout the call.
 
@@ -163,6 +187,17 @@ Each participant keeps a stable resumable research session across ordinary
 unfinished research reports and subsequent bounded tranches. Do not allocate a
 fresh research session just because a tranche completed normally. Freeze model
 selection for these sessions and their recovery calls.
+
+A session's first call carries the `--context` documents and the whole debate
+so far. Each resumed research call sends the rules, the question, and only the
+turns since that participant's last report; it names the document paths so the
+exact text can be re-read from disk. Prompt size therefore stays flat across
+rounds instead of growing with every turn.
+
+Recovery prompts are built separately. They carry no documents or transcript,
+and they withdraw sub-agents, tool use, and new-file creation rather than
+repeating the research permissions next to a contradicting suffix. Synthesis
+recovery follows the same rule.
 
 Cutoff, invalid-report, and compression recovery resumes the affected session
 within a bounded report-only attempt. Ask for the supported answer and actual
@@ -231,10 +266,15 @@ report must contain a valid checkpoint, a substantive answer, and
 displayed answer. Explicit dissent or missing controls cannot be published as
 an agreed synthesis.
 
+The synthesis prompt shows the literal `CHECKPOINT`/`END CHECKPOINT` block and
+ends by asking for it, since the validator accepts nothing looser.
+
 On synthesis failure, make one bounded same-session report-recovery attempt,
-then fall back to a substantive agreed answer if recovery fails. Bare
-verdict-only text cannot become an empty displayed answer. Retain the agreed
-content through recovery and fallback.
+then fall back to a substantive agreed answer if recovery fails. The fallback,
+also used by `--no-synthesize`, is both final agreeing reports, each labelled
+with its author: the last report alone is often a short endorsement of the
+other. Bare verdict-only text cannot become an empty displayed answer. Retain
+the agreed content through recovery and fallback.
 
 ## Report size and compression
 
@@ -256,6 +296,13 @@ All post-spawn setup, normal completion, EOF-before-exit, timeout, recovery, and
 synthesis paths must remain within bounded waits and owned cleanup. Repeated
 cancellation must not interrupt process-group escalation and reaping. Do not
 claim successful cleanup until the owned processes have been reaped.
+
+A signal the caller already ignores stays ignored, so a debate started under
+`nohup` survives hangup and a background job keeps ignoring SIGINT.
+
+Cleanup tolerates a provider that has exited but is not yet reaped. On macOS,
+signalling such a process group returns EPERM; the runner reaps it and goes on
+to drain the tail and close the journal.
 
 During a debate, SIGINT, SIGTERM, and SIGHUP only latch a stop request. The
 runner acts on it at safe polling points: at most about 50 ms while streaming,
@@ -290,7 +337,10 @@ by the transcript outcome, progress entry, and exit code, not a success phrase.
 
 Provider calls retain only bounded report/control data in memory (2,000,000
 bytes), not the entire incoming stream. Input images, tool results, partial
-messages, signatures, and stderr stay in the private disk journal. Each JSON
+messages, signatures, and stderr stay in the private disk journal. The one
+exception is a 2,000-character stderr tail: when a CLI exits non-zero, up to
+300 characters of it are appended to the logged failure reason, so a rejected
+model or failed login is visible in the progress log. Each JSON
 event is parsed separately within an 8,000,000-byte limit; completed reports
 and explicit terminal errors are still validated. Superseded report records
 are replaced, not accumulated. Printed thinking is a bounded diagnostic view;
@@ -351,14 +401,18 @@ Per-run `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CLAUDE_EFFORT`,
 `CONSENSUS_CODEX_MODEL`, and `CONSENSUS_CODEX_REASONING_EFFORT` remain supported.
 `--resolve-models` prints the fixed/overridden selection without starting a
 participant. The manifest records IDs, efforts, provenance, protocol version,
-and effective limits. Freeze this selection through research, recovery,
+and effective limits. Model and effort provenance are separate fields
+(`source`, `effort_source`), so an effort-only override is not reported as a
+skill default. Freeze this selection through research, recovery,
 compression, and synthesis. CLI rejection is surfaced, not permission to
 downgrade.
 
 The `--think` budget is aggregate across fresh and resumed Claude research
 tranches and the initial synthesis call. Each call is separately capped by
 `--claude-tranche-think`; recovery calls disable thinking and consume none of
-the aggregate budget.
+the aggregate budget. With the defaults (42000 and 7000) the budget covers six
+Claude calls. A later call runs with thinking disabled, and the progress log
+records `Claude thinking disabled for this call`.
 
 ### Strict metadata parsing
 
@@ -396,6 +450,12 @@ Required regression areas include:
   validation, same-session recovery, and substantive fallback;
 - EOF-before-exit, startup exceptions, repeated cancellation, leader-exits-first
   cleanup, termination-tail persistence, and bounded backlog handling;
+- unreadable or non-UTF-8 `--context` rejected before any artifact is reserved
+  or cleared; flat resumed-prompt size; recovery prompts without sub-agent or
+  file-creation grants;
+- exited-but-unreaped leader cleanup, output read after exit despite a passing
+  cap or semantic deadline, the full recovery window after a capped call,
+  inherited ignored signals, and retried Codex `error` events;
 - collisions, aliases, symlinks, output refusal/explicit overwrite, unique
   temporary files, private-mode preservation, and crash-durable writes;
 - fresh native case aliases, validation/reservation races, read-only overwrite
