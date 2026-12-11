@@ -2,17 +2,19 @@
 
 ## Purpose
 
-This repository maintains a Codex skill and command-line runner for structured
-Claude-Codex debates. Both participants must preserve recoverable work and
-produce validated semantic reports independently of stream liveness.
+This repository maintains a multi-agent skill and command-line runner for
+structured 2- or 3-model debates among Claude, Codex, and Gemini (`agy`). All
+active participants must preserve recoverable work and produce validated
+semantic reports independently of stream liveness.
 
 ## Authoritative checkout
 
-This repository is the single source of truth for the consensus skill. Codex
-and Claude must edit, test, and run this checkout only. The installed Codex
-skill path and any command on `PATH` must be symlinks into this checkout, not
-independently maintained copies. The former `consensus-portable` path is
-retired and must not be recreated.
+This repository is the single source of truth for the consensus skill. Claude,
+Codex, and Antigravity (`agy`) must edit, test, and run this checkout only. The
+installed skill paths (`~/.claude/skills/consensus`, `~/.codex/skills/consensus`,
+`~/.gemini/config/skills/consensus`) and any command on `PATH` must be symlinks
+into this checkout, not independently maintained copies. The former
+`consensus-portable` path is retired and must not be recreated.
 
 ## Architecture
 
@@ -30,16 +32,23 @@ retired and must not be recreated.
 
 Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 
-1. Default to `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh` using fixed
-   pins, with no dynamic documentation fetch by default. Honor per-run
-   `CONSENSUS_*` overrides, freeze the selection for the exchange, and record
-   its provenance. Never silently downgrade or change machine/app defaults.
-2. Give both participants stable research sessions. Resume those sessions for
-   normal bounded tranches as well as recovery; synthesis has its own stable
-   session.
-3. Stream both participants into separate runner-owned private fsynced journals.
-   Journal timestamped stdout/stderr read chunks, not individual CLI events.
-   Deliver generated prompts and context through stdin, not CLI arguments.
+1. Default to `claude-opus-5-5`/`xhigh`, `gpt-6.2-sol`/`xhigh`, and
+   `gemini-4-neon-xhigh` (`agy`) using fixed pins, with no dynamic
+   documentation fetch by default. Honor per-run `CONSENSUS_*` and
+   `--participants` / interactive overrides, freeze the selection for the
+   exchange, and record its provenance. Never silently downgrade or change
+   machine/app defaults. Subscription probing (`--list-providers` / interactive
+   TTY selection) runs only when explicitly invoked or interactive, never
+   during `--resolve-models` or non-interactive runs.
+2. Give all active participants (2 or 3) stable research sessions. Resume those
+   sessions for normal bounded tranches as well as recovery; synthesis has its
+   own stable session (Claude if participating, else the first participant,
+   overridable via `--synthesizer`).
+3. Stream all active participants into separate runner-owned private fsynced
+   journals (`.claude-stream.jsonl`, `.codex-stream.jsonl`,
+   `.gemini-stream.jsonl`). Journal timestamped stdout/stderr read chunks, not
+   individual CLI events. Deliver generated prompts and context through stdin,
+   not CLI arguments.
 4. Require six-field semantic checkpoints at least every 1800 seconds of ACTIVE
    participant work. Track ACTIVE time across tranches, including report-only
    recovery; exclude only peer waits/idle time. Recovery has the same six-field
@@ -49,30 +58,35 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 5. Independently check stream activity every 600 seconds by default. Five
    consecutive silent intervals cut off the live call; activity resets only
    that silence counter.
-6. Cap every live research or synthesis call for either participant at 3600
+6. Cap every live research or synthesis call for any active participant at 3600
    seconds by default, without resetting on activity. `--claude-turn-timeout`
-   remains the compatibility option for the common cap; `--codex-timeout`
-   defaults to the common cap, must be positive, and cannot exceed it. Once a
-   provider has exited, a deadline that passes while its output is still being
-   read does not discard that output.
+   remains the compatibility option for the common cap; `--codex-timeout` and
+   `--gemini-timeout` default to the common cap, must be positive, and cannot
+   exceed it. Once a provider has exited, a deadline that passes while its
+   output is still being read does not discard that output.
 7. Use bounded same-session report recovery, at most 600 seconds by default,
-   without new research or tool use. Claude recovery disables thinking.
-   Transport failure is not a semantic `DISAGREE` verdict. Recovery prompts
-   resend no documents or transcript and grant no sub-agents or new files.
+   without new research or tool use. Claude research and initial synthesis
+   receive 42,000 thinking tokens per turn by default; Claude recovery disables
+   thinking. Transport failure is not a semantic `DISAGREE` verdict. Recovery
+   prompts resend no documents or transcript and grant no sub-agents or new
+   files. An immediate turn-1 Claude non-zero exit with zero stream events
+   fails fast without wasting a `--resume` recovery call.
 8. Validate one coherent completed report: its final complete six-field
    `CHECKPOINT`, a nonempty answer, and a final-line `VERDICT: AGREE` or
    `VERDICT: DISAGREE`, literally with no case or surrounding-space
    normalization. Do not mix an earlier checkpoint with a later verdict or
    accept explicit terminal failure as successful completion.
 9. Require completed-report `new_results` to be `NONE`, `NONE: reason`, or
-   `NEW: concrete facts`. Two adjacent completed `DISAGREE`/`NONE` reports
-   from either side stall the exchange; substantive progress resets the count.
-   Preserve both completed reports.
-10. Require two consecutive completed `AGREE` reports for consensus. Agreement
-    that the question remains unresolved is agreement, not a proof.
+   `NEW: concrete facts`. N adjacent completed `DISAGREE`/`NONE` reports across
+   the N active participants stall the exchange; substantive progress resets
+   the count. Preserve all completed reports.
+10. Require N consecutive completed `AGREE` reports for unanimous consensus
+    across the N active participants (2 in a two-model debate, 3 in a
+    three-model debate). Agreement that the question remains unresolved is
+    agreement, not a proof.
 11. Require synthesis to return an internal checkpoint and `VERDICT: AGREE`.
     Validate these before stripping control material for display. Recover or
-    fall back to a substantive agreed answer on invalid or dissenting synthesis.
+    fall back to all N final agreeing reports on invalid or dissenting synthesis.
 12. Request compressed reports of at most 40,000 output tokens in every phase.
     A separate conservative 40,000-UTF-8-byte delivery guard requests
     same-session compression instead of blind truncation. Do not equate bytes
@@ -111,7 +125,10 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
     deny Agent/Task when N=0. Codex N=0 calls explicitly disable multi_agent;
     positive-N research calls must pass the
     multi-agent feature, a concurrency cap of N, and depth 1. Claude messages
-    tagged with `parent_tool_use_id` are never checkpoints or reports.
+    tagged with `parent_tool_use_id` are never checkpoints or reports. Gemini
+    (`agy`) has no native CLI sub-agent deny flag, so its sub-agent rules are
+    prompt-enforced and `step_update` frames carrying `subagent_info` are never
+    checkpoints or reports.
 
 Native delegation controls do not isolate ordinary shell/MCP access. Recursive
 model calls, semantic truthfulness, and recovery tool/research restrictions
@@ -344,3 +361,40 @@ Not changed, for the maintainer to decide:
 Offline gate: main suite, 131 hardening tests, and 30 lifecycle tests passed,
 with skill metadata, compilation, and whitespace checks. No live provider was
 called.
+
+December 10, 2026 three-model extension, subscription-aware model prompting,
+and per-turn Claude thinking update, at the maintainer's request:
+- Extended the runner from 2 models to 2 or 3 active participants among Claude
+  (`claude-opus-5-5`/`xhigh`), Codex (`gpt-6.2-sol`/`xhigh`), and Gemini via
+  Antigravity CLI `agy` (`gemini-4-neon-xhigh`, whose slug encodes `xhigh`;
+  `--effort` is passed only when explicitly overridden via
+  `CONSENSUS_GEMINI_EFFORT` or an inline/interactive override).
+- Added `--list-providers` subscription probing (`claude auth status`,
+  `codex login status`, `agy usage`), interactive TTY model selection (or
+  `--pick`, suppressed by `--participants` or `--no-prompt`), and `SKILL.md`
+  workflow guidance so agents check authenticated subscriptions and prompt the
+  user before launching a debate.
+- Generalized consensus (unanimous N consecutive `AGREE`), stall detection (N
+  adjacent `DISAGREE`/`NONE`), fallback agreed turns (all N final agreeing
+  reports), per-participant journals (`.claude-stream.jsonl`,
+  `.codex-stream.jsonl`, `.gemini-stream.jsonl`), `--first`, `--gemini-timeout`,
+  and synthesis / synthesis recovery (Claude if participating, else first
+  participant, overridable via `--synthesizer`).
+- Implemented Antigravity `agy` streaming transport (`--input-format stream-json`,
+  `--output-format stream-json`, `--disable-slash-commands`, `--conversation`
+  resumption, per-`step_index` `text_delta` assembly, `subagent_info`
+  filtering, strict `status == "SUCCESS"` validation, and Unicode line
+  separator preservation). Documented explicitly that `agy` has no native CLI
+  sub-agent deny flag (prompt-enforced only).
+- Changed Claude thinking budget to 42,000 tokens per turn (matching global
+  `CLAUDE.md`; recovery still disables thinking, and `--claude-tranche-think`
+  remains an explicit per-call cap).
+- Fixed turn-1 immediate Claude non-zero CLI exits with zero stream events so
+  they fail fast without wasting a `--resume` recovery call.
+- Linked `~/.gemini/config/skills/consensus` to this authoritative checkout.
+- Added offline acceptance tests (`FAKE_AGY`, 3-model consensus/stall,
+  non-Claude synthesis & recovery, `--list-providers`, CLI validation) and 10
+  new hardening unit tests (141 total hardening tests, 30 lifecycle tests).
+  Live `agy` transport (`--conversation` + `--input-format stream-json`) was
+  implemented from official docs and verified offline with fake CLIs; no live
+  provider was called.

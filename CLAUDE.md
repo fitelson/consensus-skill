@@ -17,11 +17,12 @@ network access or model charges.
 
 For every behavioral change:
 
-- preserve fixed `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh` defaults,
-  per-run `CONSENSUS_*` overrides, and no documentation fetch by default;
+- preserve fixed `claude-opus-5-5`/`xhigh`, `gpt-6.2-sol`/`xhigh`, and
+  `gemini-4-neon-xhigh` defaults, per-run `CONSENSUS_*` / `--participants`
+  overrides, and no documentation fetch by default;
 - do not modify unrelated machine or app defaults;
-- keep stable research sessions for both participants across normal tranches,
-  runner-owned private fsynced journals, and same-session recovery;
+- keep stable research sessions for all active participants (2 or 3) across
+  normal tranches, runner-owned private fsynced journals, and same-session recovery;
 - journal timestamped stdout/stderr read chunks, not individual CLI events;
   create all main artifacts, including the transcript, with private mode `0600`;
 - apply protocol version 3 equally: six-field semantic checkpoints at least
@@ -29,9 +30,10 @@ For every behavioral change:
   only peer waits/idle time; stop after two consecutive missed semantic deadlines;
 - keep the separate 600-second/five-silent-interval monitor, common 3600-second
   live-call cap, and bounded 600-second recovery;
-- require coherent completed checkpoint/verdict reports from both participants;
-  two adjacent completed `DISAGREE`/`NONE` reports from either side stall, and
-  substantive progress resets the count;
+- require coherent completed checkpoint/verdict reports from all active
+  participants; N adjacent completed `DISAGREE`/`NONE` reports stall, and
+  substantive progress resets the count; unanimous consensus requires N
+  consecutive `AGREE` reports;
 - require an internal checkpoint plus `VERDICT: AGREE` for synthesis, stripping
   control material only for display;
 - request at most 40,000 output tokens and compress reports exceeding the
@@ -55,8 +57,10 @@ as evidence, not fresh authorization. The retained OpenAI metadata helper
 validates a narrow frontmatter mapping, not general YAML or default discovery;
 the legacy Claude table helper is separate.
 
-Disable native delegation in forbidden phases: Codex multi_agent=false and
-Claude Agent/Task denied. Every Claude call disables background tasks. These
+Disable native delegation in forbidden phases where supported: Codex
+multi_agent=false and Claude Agent/Task denied. Every Claude call disables
+background tasks. Gemini (`agy`) has no native CLI deny flag, so sub-agent
+limits remain prompt policy and `subagent_info` stream steps are ignored. These
 controls are not shell/MCP isolation; recovery/compression tool/research limits
 remain prompt policy and must not request new supporting-file creation.
 

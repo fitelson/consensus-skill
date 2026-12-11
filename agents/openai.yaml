@@ -1,4 +1,4 @@
 interface:
   display_name: "Consensus Debate"
-  short_description: "Run durable Claude-Codex audits with semantic checkpoints"
-  default_prompt: "Use $consensus for a Claude-Codex audit with fixed claude-opus-5-5/xhigh and gpt-6.2-sol/xhigh defaults, resumable sessions, and validated compressed reports."
+  short_description: "Run durable 2- or 3-model audits (Claude, Codex, Gemini) with semantic checkpoints"
+  default_prompt: "Use $consensus: check authenticated subscriptions with --list-providers, ask which 2 or 3 models to debate (defaults: claude-opus-5-5/xhigh, gpt-6.2-sol/xhigh, gemini-4-neon-xhigh), and run the canonical runner."

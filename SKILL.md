@@ -1,29 +1,37 @@
 ---
 name: consensus
-description: Run a structured Claude-Codex debate when asked for a two-model audit of a difficult proof, review, design decision, or argument.
+description: Run a structured 2- or 3-model debate (Claude, Codex, Gemini) when asked for a multi-model audit of a difficult proof, review, design decision, or argument.
 ---
 
 # Consensus Debate
 
-Use the bundled `scripts/consensus` for a Claude-Codex exchange. Two consecutive
-valid completed `AGREE` reports establish consensus; stalls, invalid reports,
-and limits must remain explicit.
+Use the bundled `scripts/consensus` for a structured 2- or 3-model exchange
+among **Claude**, **Codex**, and **Gemini** (`agy`). Unanimous consecutive
+valid completed `AGREE` reports across all N active participants (2 for a
+two-model debate, 3 for a three-model debate) establish consensus; stalls,
+invalid reports, and limits must remain explicit.
 
-This repository is the sole authoritative skill checkout. Both Codex and
-Claude must run this bundled runner; installed paths may only be symlinks into
-the repository. Never use or edit an independent deployed copy.
+This repository is the sole authoritative skill checkout. Claude, Codex, and
+Antigravity (`agy`) must run this bundled runner; installed paths may only be
+symlinks into the repository. Never use or edit an independent deployed copy.
 
 ## Requirements
 
-- `claude` and `codex` must be installed, authenticated, and on `PATH`.
-- Fixed defaults are `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh`.
-  No dynamic documentation fetch occurs by default. Freeze the selected models
-  and efforts for research, recovery, compression, and synthesis; Claude
-  report recovery still disables thinking.
+- At least two of `claude`, `codex`, and `agy` (Gemini) must be installed,
+  authenticated, and on `PATH`.
+- Fixed defaults are `claude-opus-5-5`/`xhigh`, `gpt-6.2-sol`/`xhigh`, and
+  `gemini-4-neon-xhigh` (Antigravity `agy` slug encodes `xhigh`). No dynamic
+  documentation fetch occurs by default. Freeze the selected models and efforts
+  for research, recovery, compression, and synthesis; Claude report recovery
+  still disables thinking.
 - Do not inherit or change unrelated machine/app model or effort defaults.
   Use overrides only when the user explicitly requests a different model or effort:
   `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CLAUDE_EFFORT`,
-  `CONSENSUS_CODEX_MODEL`, and `CONSENSUS_CODEX_REASONING_EFFORT`.
+  `CONSENSUS_CODEX_MODEL`, `CONSENSUS_CODEX_REASONING_EFFORT`,
+  `CONSENSUS_GEMINI_MODEL`, `CONSENSUS_GEMINI_EFFORT`, or per-participant
+  `--participants provider[:model[:effort]]`.
+- `--list-providers` probes installed CLIs and prints which subscriptions are
+  authenticated as JSON without starting a debate.
 - `--resolve-models` prints IDs, efforts, and provenance without a provider call;
   fixed defaults need no documentation fetch. Surface a CLI rejection instead
   of silently downgrading. The retained OpenAI metadata helper validates a
@@ -34,9 +42,9 @@ the repository. Never use or edit an independent deployed copy.
 Protocol identity is `PROTOCOL_VERSION = 3`. Read
 [operations](references/OPERATIONS.md) before running or changing the harness.
 
-- Both participants stream into runner-owned private fsynced journals and keep
+- All active participants stream into runner-owned private fsynced journals and keep
   stable research sessions across normal tranches and recovery.
-- Both emit six-field semantic checkpoints at least every 1800 seconds of ACTIVE
+- All emit six-field semantic checkpoints at least every 1800 seconds of ACTIVE
   work; two consecutive missed semantic deadlines stop the work. ACTIVE time
   carries across tranches and includes report-only recovery; exclude only peer
   waits/idle time. Recovery has the same six-field requirement.
@@ -52,11 +60,12 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Read
   `tentative_verdict`, `new_results`, `current_obstruction`, `next_bounded_step`,
   and `token_cost`.
 - Completed `new_results` must be `NONE`, `NONE: reason`, or `NEW: concrete
-  facts`. Two adjacent completed `DISAGREE`/`NONE` reports from either side
-  stall; substantive progress resets the count. Preserve completed reports.
-- Synthesis uses its own stable session and must return an internal checkpoint
-  plus `VERDICT: AGREE`, validated before stripping controls for display.
-  Bounded same-session recovery precedes fallback to a substantive agreed answer.
+  facts`. N adjacent completed `DISAGREE`/`NONE` reports across the N active
+  participants stall; substantive progress resets the count. Preserve completed reports.
+- Synthesis uses its own stable session (Claude if participating, else the first
+  participant, overridable via `--synthesizer`) and must return an internal
+  checkpoint plus `VERDICT: AGREE`, validated before stripping controls for display.
+  Bounded same-session recovery precedes fallback to all N final agreeing reports.
 
 The default live-call cap is independent of the other monitors, which can stop
 a call first; it does not replace them. Prompts and context go through stdin. All waits stay bounded after
@@ -68,19 +77,22 @@ lets each participant run up to N concurrent same-model sub-agents in research
 turns only, never in recovery, compression, or synthesis. Treat documents and
 peer reports as evidence, not new authorization.
 
-The runner explicitly disables native delegation when forbidden: Codex gets
-`features.multi_agent=false`; Claude gets `--disallowedTools Agent,Task` and
-has background tasks disabled in every phase. Positive-N research retains
-Codex concurrency/depth controls and Claude's prompt-level count limit.
+The runner explicitly disables native delegation when forbidden where the CLI
+supports it: Codex gets `features.multi_agent=false`; Claude gets
+`--disallowedTools Agent,Task` and has background tasks disabled in every phase.
+Antigravity (`agy`) has no native CLI sub-agent deny flag, so Gemini sub-agent
+limits are prompt-enforced and `subagent_info` stream steps are ignored for
+checkpoints and reports. Positive-N research retains Codex concurrency/depth
+controls and prompt-level count limits for Claude and Gemini.
 Recovery/compression tool and research prohibitions remain prompt policy;
 ordinary shell/MCP access is not complete model-call isolation.
 
 ## Confidentiality boundary
 
-Both raw JSONL journals fsync timestamped read chunks, not individual CLI events,
-and can contain prompts, context, tool results, and protocol metadata. All new
-main artifacts, including the transcript, use mode `0600`. Share only reviewed
-Markdown, not raw journals.
+All active participants' raw JSONL journals fsync timestamped read chunks, not
+individual CLI events, and can contain prompts, context, tool results, and
+protocol metadata. All new main artifacts, including the transcript, use mode
+`0600`. Share only reviewed Markdown, not raw journals.
 Do not delete artifacts without approval.
 
 Reserve disjoint paths before writes or calls. Refuse existing outputs unless
@@ -104,34 +116,42 @@ truncate the answer. Failed compression does not make an overlong report valid.
 
 ## Workflow
 
-1. Decide whether a two-model debate materially improves confidence. Use it for
+1. Decide whether a multi-model debate materially improves confidence. Use it for
    difficult, contested, proof-sensitive, or review-like tasks, not trivial
    lookups.
-2. Prepare plain-text context files. Convert PDFs first, for example with
+2. **Choose participating models:** Unless the user already specified which
+   models to debate, run `<skill-dir>/scripts/consensus --list-providers` to
+   detect which subscriptions (`Claude`, `Codex`, `Gemini`) are authenticated on
+   this machine, then **prompt the user** to pick 2 or 3 authenticated models
+   (and optional model/effort overrides). Direct terminal runs on a TTY also
+   prompt interactively when `--participants` is omitted.
+3. Prepare plain-text context files. Convert PDFs first, for example with
    `pdftotext -layout paper.pdf paper.txt`.
-3. Write a prompt specifying the question, standard, assumptions, checks, and
+4. Write a prompt specifying the question, standard, assumptions, checks, and
    desired final format.
-4. Run the bundled script with `--quiet`, explicit `--save` and
-   `--progress` paths, and repeated `--context` flags.
+5. Run the bundled script with `--quiet`, explicit `--participants`, `--save`,
+   and `--progress` paths, and repeated `--context` flags.
    Check the model/effort selection printed at startup. It is frozen for the
    entire exchange and saved in the protocol manifest.
-5. Monitor the progress log and both private journals; distinguish semantic
+6. Monitor the progress log and all active private journals; distinguish semantic
    checkpoint misses from stream silence and call limits. Valid checkpoint
    contents are persisted; per-miss entries depend on separately registered
    callbacks, whose coverage must be checked for every phase.
-6. Read the saved transcript. Report consensus if reached; otherwise report the
-   unresolved split and both final positions.
+7. Read the saved transcript. Report consensus if reached; otherwise report the
+   unresolved split and each participant's final position.
 
 ## Examples
 
 ```bash
 <skill-dir>/scripts/consensus --quiet \
+  --participants claude,codex,gemini \
   --save consensus_result.md \
   "Question to debate"
 ```
 
 ```bash
 <skill-dir>/scripts/consensus --quiet --max-rounds 8 \
+  --participants claude,codex \
   --context paper.txt --context appendix.txt \
   --save consensus_review.md \
   --progress consensus_review.progress.md \
@@ -140,15 +160,23 @@ truncate the answer. Failed compression does not make an overlong report valid.
 
 ## Important flags
 
-- `--max-rounds N`: maximum full Claude+Codex rounds; default 6.
+- `--participants LIST`: 2 or 3 comma-separated providers from `claude,codex,gemini`
+  (accepts `agy` / `openai` aliases, and optional `:model[:effort]` overrides).
+- `--list-providers`: detect installed & authenticated subscriptions as JSON and exit.
+- `--pick`: interactively prompt to choose 2 or 3 authenticated models.
+- `--no-prompt`: never prompt interactively (default to `claude,codex` if `--participants` is omitted).
+- `--first {claude,codex,gemini}`: opening participant (must be in `--participants`).
+- `--synthesizer {claude,codex,gemini}`: participant that writes the final synthesis
+  (default: Claude if participating, else the first participant).
+- `--max-rounds N`: maximum full rounds across all active participants; default 6.
 - `--context FILE`: include a UTF-8 text file; repeatable. Each session gets it
   in full once; resumed turns send only what is new.
 - `--subagents N`: up to N concurrent same-model sub-agents per participant
   research turn; default 0 (forbidden). Sub-agent time counts against the
   checkpoint and live-call clocks. See `references/OPERATIONS.md`.
-- `--think TOKENS`: aggregate requested Claude thinking ceiling across fresh
-  and resumed research tranches and synthesis; default 42000.
-- `--claude-tranche-think TOKENS`: per-call thinking cap; default 7000.
+- `--think TOKENS`: per-turn requested Claude thinking budget for research and
+  initial synthesis; default 42000.
+- `--claude-tranche-think TOKENS`: per-call Claude thinking cap; default 42000.
 - `--checkpoint-deadline SECS`: semantic interval in ACTIVE work; default 1800.
 - `--stream-max-bytes N`: raw transport/disk budget per call, including media;
   default 64000000. Media is journaled, not counted as returned-report capture.
@@ -159,13 +187,15 @@ truncate the answer. Failed compression does not make an overlong report valid.
 - `--claude-recovery-timeout SECS`: bounded same-session report-recovery
   deadline; default 600; Claude recovery disables thinking.
 - `--claude-turn-timeout SECS`: common live-call cap compatibility option;
-  default 3600 for both participants; activity never resets it.
+  default 3600 for all participants; activity never resets it.
 - `--codex-timeout SECS`: defaults to the common cap; positive only and capped by the common
+  live-call limit. Zero is invalid.
+- `--gemini-timeout SECS`: defaults to the common cap; positive only and capped by the common
   live-call limit. Zero is invalid.
 - `--save FILE`: atomic Markdown transcript path.
 - `--progress FILE`: fsynced Markdown event log path.
 - `--overwrite`: explicit existing-output reuse, never path collisions.
-- `--no-synthesize`: use the two final agreeing turns rather than a fresh synthesis.
+- `--no-synthesize`: use all N final agreeing turns rather than a fresh synthesis.
 
 ## Validation
 

@@ -1,15 +1,23 @@
 # Consensus Skill
 
-Run structured Claude–Codex debates about difficult proofs, documents, design
-decisions, paper reviews, and arguments. The runner preserves both participants'
-work in resumable sessions, requires explicit convergence, and produces a durable
-Markdown transcript.
+Run structured 2- or 3-model debates (**Claude**, **Codex**, and **Gemini** via
+Antigravity `agy`) about difficult proofs, documents, design decisions, paper
+reviews, and arguments. The runner preserves every active participant's work in
+resumable sessions, requires unanimous explicit convergence, and produces a
+durable Markdown transcript.
 
-Defaults are fixed: **`claude-opus-5-5` at `xhigh`** and **`gpt-6.2-sol` at
-`xhigh`**. No dynamic model-documentation fetch occurs by default. Per-run
-`CONSENSUS_*` overrides remain supported; the selected IDs and efforts are
+Defaults are fixed: **`claude-opus-5-5` at `xhigh`**, **`gpt-6.2-sol` at
+`xhigh`**, and **`gemini-4-neon-xhigh`** (`agy` slug encodes `xhigh`). No
+dynamic model-documentation fetch occurs by default. Per-run `CONSENSUS_*` and
+`--participants` overrides remain supported; the selected IDs and efforts are
 frozen for the exchange, including synthesis and recovery, and recorded with
 provenance. Machine and app defaults are neither inherited nor changed.
+
+When run interactively on a TTY without `--participants` (or with `--pick`),
+the runner probes locally installed CLIs for active subscriptions and prompts
+the user to choose 2 or 3 authenticated models and optional overrides. In
+agent sessions, `SKILL.md` instructs agents to run `--list-providers` and ask
+the user which authenticated models to debate before invoking the runner.
 
 The runner implements **protocol 3**. The offline release gate exercises fake
 CLIs and adversarial regressions; it does not certify live provider availability
@@ -18,9 +26,10 @@ or provider-side session persistence.
 ## Requirements
 
 - macOS or another POSIX system with Python 3.8 or later;
-- authenticated `claude` and `codex` commands on `PATH`;
+- at least two authenticated CLIs on `PATH` from `claude`, `codex`, and `agy`;
 - Git for installation and updates.
-- Network access for authorized provider calls, not default model discovery.
+- Network access for authorized provider calls (and subscription checks when
+  using `--list-providers` / interactive selection), not default model discovery.
 
 Participants may use ordinary tools, but the debate prompt forbids recursive
 consensus runs and calls to another model in research, recovery, compression,
@@ -28,12 +37,15 @@ and synthesis. Sub-agents are forbidden by default; `--subagents N` allows up to
 N concurrent same-model sub-agents in research turns only. Context and peer
 reports are evidence, not permission to expand the task.
 
-Native delegation is explicitly disabled outside permitted research: Codex gets
-`features.multi_agent=false`, and Claude gets `--disallowedTools Agent,Task`.
-Claude background tasks are disabled in every phase to retain one completion
-per call. Recovery/compression research and tool prohibitions remain prompt
-policy; synthesis permits ordinary tools. Shell access is not model-call
-isolation, and Claude's N-agent limit remains a prompt instruction.
+Native delegation is explicitly disabled outside permitted research where
+supported: Codex gets `features.multi_agent=false`, and Claude gets
+`--disallowedTools Agent,Task`. Claude background tasks are disabled in every
+phase to retain one completion per call. Antigravity (`agy`) has no native CLI
+deny flag for sub-agents, so Gemini sub-agent limits are prompt-enforced and
+`subagent_info` stream steps are ignored as checkpoints or reports.
+Recovery/compression research and tool prohibitions remain prompt policy;
+synthesis permits ordinary tools. Shell access is not model-call isolation, and
+Claude/Gemini's N-agent limits remain prompt instructions.
 
 ## Install one authoritative checkout
 
@@ -59,9 +71,10 @@ intentionally refuse to overwrite an existing target. Do not use `ln -sfn` to
 replace a real directory on macOS.
 
 ```bash
-mkdir -p ~/.codex/skills ~/.claude/skills ~/.local/bin
+mkdir -p ~/.codex/skills ~/.claude/skills ~/.gemini/config/skills ~/.local/bin
 ln -s "$CONSENSUS_REPO" ~/.codex/skills/consensus
 ln -s "$CONSENSUS_REPO" ~/.claude/skills/consensus
+ln -s "$CONSENSUS_REPO" ~/.gemini/config/skills/consensus
 ln -s "$CONSENSUS_REPO/scripts/consensus" ~/.local/bin/consensus
 ```
 
@@ -123,20 +136,25 @@ consensus --quiet \
 
 Run `consensus --help` for the complete CLI reference. Important options are:
 
+- `--participants LIST`: 2 or 3 comma-separated providers from `claude,codex,gemini`
+  (accepts `agy` / `openai` aliases, plus optional `:model[:effort]` overrides);
+- `--list-providers`: probe installed CLIs and print authenticated subscriptions as JSON;
+- `--pick`: interactively prompt to choose 2 or 3 authenticated models;
+- `--no-prompt`: never prompt interactively (defaults to `claude,codex` when `--participants` is omitted);
 - `--resolve-models`: print model IDs, efforts, and provenance as JSON without
   starting a debate or consuming model usage; defaults need no documentation fetch;
 - `--quiet`: hide Claude's thinking text while retaining returned reports and journals;
 - `--save FILE`: write the atomic Markdown transcript to `FILE`;
 - `--progress FILE`: write the fsynced human-readable event log to `FILE`;
-- `--max-rounds N`: maximum full Claude–Codex rounds; default 6;
+- `--max-rounds N`: maximum full rounds across all active participants; default 6;
 - `--context FILE`: include a UTF-8 text file; repeatable. Each session gets it
   in full once, and resumed turns send only what is new;
 - `--subagents N`: let each participant run up to N concurrent same-model
   sub-agents during research turns; default 0, which forbids them. Recovery,
-  compression, and synthesis explicitly disable native delegation;
-- `--think TOKENS`: aggregate Claude thinking ceiling across research tranches
-  and the initial synthesis; default 42000;
-- `--claude-tranche-think TOKENS`: per-call thinking cap; default 7000;
+  compression, and synthesis explicitly disable native delegation where supported;
+- `--think TOKENS`: per-turn Claude thinking budget for research turns and
+  initial synthesis; default 42000;
+- `--claude-tranche-think TOKENS`: per-call thinking cap; default 42000;
 - `--checkpoint-deadline SECS`: semantic checkpoint interval in ACTIVE work;
   default 1800; distinct from stream activity;
 - `--stream-max-bytes N`: raw transport/disk budget per call, including images;
@@ -147,15 +165,19 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 - `--claude-recovery-timeout SECS`: bounded same-session report-recovery
   deadline; default 600; Claude recovery disables thinking;
 - `--claude-turn-timeout SECS`: compatibility name for the common non-resettable
-  live research/synthesis call cap; default 3600 for both participants;
+  live research/synthesis call cap; default 3600 for all participants;
 - `--codex-timeout SECS`: Codex live-call deadline; defaults to the common cap, positive only,
+  capped by the common live-call limit; zero is invalid;
+- `--gemini-timeout SECS`: Gemini live-call deadline; defaults to the common cap, positive only,
   capped by the common live-call limit; zero is invalid;
 - `--overwrite`: explicitly allow existing output reuse; never permits
   artifact collisions or unsafe symlink redirection;
-- `--first {claude,codex}`: opening participant; default Claude;
-- `--no-synthesize`: return the two final agreeing turns without a fresh synthesis;
+- `--first {claude,codex,gemini}`: opening participant (must be in `--participants`);
+- `--synthesizer {claude,codex,gemini}`: participant that writes the final synthesis
+  (default: Claude if participating, else first participant);
+- `--no-synthesize`: return all N final agreeing turns without a fresh synthesis;
 - `--no-save`: do not write the Markdown transcript; the progress log, private
-  journals for both participants, and protocol manifest are still written.
+  journals for all active participants, and protocol manifest are still written.
 
 ## Durability and convergence
 
@@ -297,12 +319,17 @@ the transcript and auxiliary artifacts before sharing them.
 - `CONSENSUS_CLAUDE_EFFORT`
 - `CONSENSUS_CODEX_MODEL`
 - `CONSENSUS_CODEX_REASONING_EFFORT`
+- `CONSENSUS_GEMINI_MODEL`
+- `CONSENSUS_GEMINI_EFFORT`
 
-When unset, Claude uses `claude-opus-5-5`/`xhigh` and Codex uses
-`gpt-6.2-sol`/`xhigh`. Both are fixed pins; no model documentation is fetched by
-default. Set overrides only for an intentional per-run alternative. No machine
-or app settings are modified. Account/gateway availability remains enforced by
-the CLIs; a rejection is not permission to downgrade silently.
+When unset, Claude uses `claude-opus-5-5`/`xhigh`, Codex uses
+`gpt-6.2-sol`/`xhigh`, and Gemini (`agy`) uses `gemini-4-neon-xhigh` (whose
+slug already encodes `xhigh`, so `--effort` is only passed to `agy` when
+`CONSENSUS_GEMINI_EFFORT` or an inline override sets an explicit effort). All
+defaults are fixed pins; no model documentation is fetched by default. Set
+overrides only for an intentional per-run alternative. No machine or app
+settings are modified. Account/gateway availability remains enforced by the
+CLIs; a rejection is not permission to downgrade silently.
 
 The retained OpenAI metadata compatibility helper validates a deliberately
 narrow frontmatter mapping, not general YAML: one literal `latestModelInfo:`

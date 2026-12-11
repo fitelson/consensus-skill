@@ -24,6 +24,13 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1:3] == ["auth", "status"]:
+    if os.environ.get("FAKE_CLAUDE_AUTH") == "unauthenticated":
+        print(json.dumps({"loggedIn": False}))
+        raise SystemExit(1)
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
+    raise SystemExit(0)
+
 mode = os.environ.get("FAKE_CLAUDE_MODE", "success")
 recovery = os.environ.get("CLAUDE_CODE_DISABLE_THINKING") == "1"
 prompt = sys.stdin.read()
@@ -218,9 +225,17 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1:3] == ["login", "status"]:
+    if os.environ.get("FAKE_CODEX_AUTH") == "unauthenticated":
+        print("Not logged in", file=sys.stderr)
+        raise SystemExit(1)
+    print("Logged in using ChatGPT")
+    raise SystemExit(0)
+
 out = sys.argv[sys.argv.index("-o") + 1]
 prompt = sys.stdin.read()
 mode = os.environ.get("FAKE_CODEX_MODE", "success")
+is_synthesis = "FINAL AGREED ANSWER:" in prompt
 print(json.dumps({"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"}), flush=True)
 if mode == "activity":
     for _ in range(12):
@@ -272,12 +287,163 @@ with open(out, "w", encoding="utf-8") as handle:
         report = report.replace("Mock Codex report.", "x" * 50000)
     if mode == "line_separators":
         report = report.replace("Mock Codex report.", "Mock Codex report: a\u2028b\u2029c\x85d.")
+    if is_synthesis:
+        report = (
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+            "new_results: NEW: codex synthesis\ncurrent_obstruction: none\n"
+            "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+            "Mock Codex synthesis.\nVERDICT: AGREE\n"
+        )
     handle.write(report)
 if mode == "retried_error":
     # Codex reports a retried stream reconnect as a top-level error event.
     print(json.dumps({"type": "error", "message": "Reconnecting... 1/5"}), flush=True)
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": report}}), flush=True)
 print(json.dumps({"type": "turn.completed"}), flush=True)
+'''
+
+
+FAKE_AGY = r'''#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+
+if sys.argv[1:2] == ["usage"]:
+    if os.environ.get("FAKE_AGY_AUTH") == "unauthenticated":
+        print("authentication required", file=sys.stderr)
+        raise SystemExit(1)
+    print("Quota:\nGemini Models          Weekly Limit Remaining     90%   2026-12-17 13:10 EST")
+    raise SystemExit(0)
+
+raw_stdin = sys.stdin.read().strip()
+msg = json.loads(raw_stdin.splitlines()[0]) if raw_stdin else {}
+prompt = msg.get("message", {}).get("content", "")
+mode = os.environ.get("FAKE_AGY_MODE", "success")
+is_synthesis = "FINAL AGREED ANSWER:" in prompt
+is_recovery = "EXTERNAL RECOVERY TRANCHE" in prompt or "SYNTHESIS RECOVERY:" in prompt
+cid = "00000000-0000-4000-8000-000000000002"
+if "--conversation" in sys.argv:
+    cid = sys.argv[sys.argv.index("--conversation") + 1]
+
+call_log = os.environ.get("FAKE_AGY_CALL_LOG")
+if call_log:
+    with open(call_log, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "argv": sys.argv[1:],
+            "prompt_length": len(prompt),
+            "synthesis": is_synthesis,
+            "recovery": is_recovery,
+            "subagent_rule": "- Sub-agents:" in prompt,
+            "forbids_subagents": "delegate your role to a sub-agent" in prompt,
+            "creates_files": "write longer material to a project file" in prompt
+                             or "longer supporting material in a project file" in prompt,
+            "checkpoint_template": "END CHECKPOINT" in prompt,
+        }) + "\n")
+
+pid_file = os.environ.get("FAKE_AGY_PID_FILE")
+if pid_file:
+    with open(pid_file, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+
+print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "tools": []}}), flush=True)
+
+if is_synthesis and mode == "synthesis_recover" and not is_recovery:
+    time.sleep(20)
+
+if mode == "interrupt" and not is_recovery:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as handle:
+            handle.write(str(child.pid))
+    while True:
+        time.sleep(0.1)
+
+if mode == "terminal_error":
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": cid, "status": "ERROR", "response": "",
+        "error": "simulated gemini failure",
+    }}), flush=True)
+    raise SystemExit(0)
+
+if mode == "disagree_once":
+    count_file = os.environ.get("FAKE_AGY_COUNT_FILE")
+    calls = 0
+    if count_file and os.path.exists(count_file):
+        calls = int(open(count_file, encoding="utf-8").read().strip() or "0")
+    calls += 1
+    if count_file:
+        open(count_file, "w", encoding="utf-8").write(str(calls))
+    verdict = "DISAGREE" if calls == 1 else "AGREE"
+    progress = "NEW: round 1 objection" if calls == 1 else "NEW: round 2 agreement"
+elif is_synthesis:
+    verdict = "AGREE"
+    progress = "NEW: gemini synthesis"
+elif mode == "stalled":
+    verdict = "DISAGREE"
+    progress = "NONE: repeated search"
+elif mode == "disagree":
+    verdict = "DISAGREE"
+    progress = "NEW: continuing gemini analysis"
+else:
+    verdict = "AGREE"
+    progress = "NEW: independently checked by gemini"
+
+body = "Mock Gemini synthesis recovered." if (is_synthesis and is_recovery) else (
+    "Mock Gemini synthesis." if is_synthesis else "Mock Gemini report."
+)
+if mode == "oversize_once" and not is_recovery:
+    body = "g" * 50000
+elif mode == "line_separators":
+    body = "Mock Gemini report: x\u2028y\u2029z\x85w."
+
+report = (
+    f"CHECKPOINT\nelapsed: 1s\ntentative_verdict: {verdict}\n"
+    f"new_results: {progress}\ncurrent_obstruction: none\n"
+    f"next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+    f"{body}\nVERDICT: {verdict}"
+)
+
+if mode == "subagent_stream" and not is_recovery:
+    leak = (
+        "CHECKPOINT\nelapsed: 1s\ntentative_verdict: DISAGREE\n"
+        "new_results: NEW: SUBAGENT-LEAK\ncurrent_obstruction: none\n"
+        "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+        "SUBAGENT-LEAK\nVERDICT: DISAGREE"
+    )
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 1, "state": "DONE",
+        "step_type": "agent_response", "text_delta": leak,
+        "subagent_info": {"subagents": [{"role": "helper"}]},
+    }}), flush=True)
+    # Stream parent response in two chunks; leave result.response empty to test fallback.
+    half = len(report) // 2
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 2, "state": "ACTIVE",
+        "step_type": "agent_response", "text_delta": report[:half],
+    }}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 2, "state": "DONE",
+        "step_type": "agent_response", "text_delta": report[half:],
+    }}), flush=True)
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": cid, "status": "SUCCESS", "response": "",
+    }}), flush=True)
+else:
+    half = len(report) // 2
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 2, "state": "ACTIVE",
+        "step_type": "agent_response", "text_delta": report[:half],
+    }}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": cid, "step_index": 2, "state": "DONE",
+        "step_type": "agent_response", "text_delta": report[half:],
+    }}), flush=True)
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": cid, "status": "SUCCESS", "response": report,
+    }}), flush=True)
 '''
 
 
@@ -306,6 +472,8 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
         "CONSENSUS_CLAUDE_EFFORT",
         "CONSENSUS_CODEX_MODEL",
         "CONSENSUS_CODEX_REASONING_EFFORT",
+        "CONSENSUS_GEMINI_MODEL",
+        "CONSENSUS_GEMINI_EFFORT",
     ):
         env.pop(key, None)
     env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
@@ -332,14 +500,20 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
     )
     if proc.returncode != expected_code:
         raise AssertionError(proc.stderr or proc.stdout)
-    journal = Path(str(progress) + ".claude-stream.jsonl")
-    rows = [json.loads(line) for line in journal.read_text().splitlines() if line]
-    assert rows and rows[0]["type"] == "consensus_stream_journal"
-    assert save.exists() and progress.exists()
     manifest = Path(str(progress) + ".protocol.json")
     protocol = json.loads(manifest.read_text(encoding="utf-8"))
     assert protocol["stream_activity_extends_absolute_deadline"] is False
-    assert stat.S_IMODE(journal.stat().st_mode) == 0o600
+    active = protocol.get("participants", ["Claude", "Codex"])
+    first_journal = Path(str(progress) + f".{active[0].lower()}-stream.jsonl")
+    for who in active:
+        journal_path = Path(str(progress) + f".{who.lower()}-stream.jsonl")
+        assert stat.S_IMODE(journal_path.stat().st_mode) == 0o600
+        jrows = [json.loads(line) for line in journal_path.read_text().splitlines() if line]
+        assert jrows and jrows[0]["type"] == "consensus_stream_journal"
+    claude_journal = Path(str(progress) + ".claude-stream.jsonl")
+    chosen_journal = claude_journal if claude_journal.exists() else first_journal
+    rows = [json.loads(line) for line in chosen_journal.read_text().splitlines() if line]
+    assert save.exists() and progress.exists()
     return (
         progress.read_text(encoding="utf-8"),
         rows,
@@ -368,6 +542,7 @@ def main():
         fake_bin.mkdir()
         write_executable(fake_bin / "claude", textwrap.dedent(FAKE_CLAUDE))
         write_executable(fake_bin / "codex", textwrap.dedent(FAKE_CODEX))
+        write_executable(fake_bin / "agy", textwrap.dedent(FAKE_AGY))
 
         success, _, _ = run_case(root, fake_bin, "success", "success")
         assert "Run completed" in success
@@ -656,7 +831,7 @@ def main():
         initial_args, recovered_args = initial_call["argv"], recovered_call["argv"]
         research_session = initial_args[initial_args.index("--session-id") + 1]
         assert recovered_args[recovered_args.index("--resume") + 1] == research_session
-        assert initial_call["thinking_tokens"] == "7000"
+        assert initial_call["thinking_tokens"] == "42000"
         assert initial_call["thinking_disabled"] is False
         assert recovered_call["thinking_tokens"] is None
         assert recovered_call["thinking_disabled"] is True
@@ -788,14 +963,14 @@ def main():
         assert "STALLED" not in progressing
         assert progressing.count("## Claude") == 2 and progressing.count("## Codex") == 2
 
-        budget_log = root / "aggregate-thinking-calls.jsonl"
+        budget_log = root / "per-turn-thinking-calls.jsonl"
         codex_budget_log = root / "codex-continuation-calls.jsonl"
         run_case(
             root,
             fake_bin,
-            "aggregate-thinking-budget",
+            "per-turn-thinking-budget",
             "disagree",
-            max_rounds=6,
+            max_rounds=7,
             extra_env={"FAKE_CLAUDE_CALL_LOG": str(budget_log),
                        "FAKE_CODEX_CALL_LOG": str(codex_budget_log)},
         )
@@ -807,8 +982,8 @@ def main():
             for call in budget_calls
             if call["thinking_tokens"] is not None
         ]
-        assert sum(fresh_allocations) == 42000
-        assert all(allocation <= 7000 for allocation in fresh_allocations)
+        # 42,000 tokens per turn: never exhausted on turn 7+.
+        assert fresh_allocations == [42000] * 7, fresh_allocations
         initial = budget_calls[0]["argv"]
         stable_id = initial[initial.index("--session-id") + 1]
         for call in budget_calls[1:]:
@@ -817,6 +992,19 @@ def main():
         assert "resume" not in codex_calls[0]
         assert all("resume" in argv and "00000000-0000-4000-8000-000000000001" in argv
                    for argv in codex_calls[1:])
+
+        # Explicit --claude-tranche-think still caps per-turn thinking.
+        capped_think_log = root / "capped-thinking-calls.jsonl"
+        run_case(
+            root, fake_bin, "capped-per-turn-thinking", "disagree", max_rounds=2,
+            extra_args=["--claude-tranche-think", "7000"],
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(capped_think_log)},
+        )
+        capped_allocations = [
+            int(json.loads(line)["thinking_tokens"])
+            for line in capped_think_log.read_text().splitlines()
+        ]
+        assert capped_allocations == [7000, 7000], capped_allocations
 
         large_context = root / "large-context.txt"
         large_context.write_text("x" * 1_200_000, encoding="utf-8")
@@ -899,29 +1087,185 @@ def main():
         assert "CONSENSUS REACHED" in capped_transcript
         assert "recovered after the cap" in capped_transcript
 
-        # The CLI's own stderr explains a failed exit in the progress log.
+        # The CLI's own stderr explains a failed exit in the progress log, and
+        # an immediate turn-1 CLI failure with no session skips wasted recovery.
+        rejected_log = root / "cli-rejects-calls.jsonl"
         rejected_progress, _, _ = run_case(
             root, fake_bin, "cli-rejects", "cli_rejects", expected_code=1,
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(rejected_log)},
         )
         assert "claude exited with status 1: error: model mock-model is not available" \
             in rejected_progress, rejected_progress
+        assert len(rejected_log.read_text().splitlines()) == 1
+        assert "Claude invalid report 2/2" not in rejected_progress
 
-        # Raising the common live-call cap raises Codex's cap too.
+        # Raising the common live-call cap raises Codex's and Gemini's caps too.
         run_case(root, fake_bin, "common-cap", "success",
                  extra_args=["--claude-turn-timeout", "7200"])
         caps = json.loads((root / "common-cap.progress.md.protocol.json").read_text())
-        assert caps["claude_turn_timeout_seconds"] == caps["codex_turn_timeout_seconds"] == 7200
+        assert caps["claude_turn_timeout_seconds"] == caps["codex_turn_timeout_seconds"] == caps["gemini_turn_timeout_seconds"] == 7200
         run_case(root, fake_bin, "codex-cap", "success",
-                 extra_args=["--claude-turn-timeout", "7200", "--codex-timeout", "100"])
+                 extra_args=["--claude-turn-timeout", "7200", "--codex-timeout", "100", "--gemini-timeout", "200"])
         caps = json.loads((root / "codex-cap.progress.md.protocol.json").read_text())
         assert caps["codex_turn_timeout_seconds"] == 100
+        assert caps["gemini_turn_timeout_seconds"] == 200
 
-        # Using up the aggregate thinking budget is recorded, not silent.
+        # Explicitly disabling Claude thinking (--think 0) is logged, not silent.
         exhausted_progress, _, _ = run_case(
-            root, fake_bin, "thinking-exhausted", "disagree", max_rounds=2,
-            extra_args=["--think", "7000"],
+            root, fake_bin, "thinking-disabled", "disagree", max_rounds=2,
+            extra_args=["--think", "0"],
         )
-        assert exhausted_progress.count("Claude thinking disabled for this call") == 1
+        assert exhausted_progress.count("Claude thinking disabled for this call") == 2
+
+        # --- Three-model & Gemini (agy) acceptance tests ---
+        agy_log = root / "three-model-agy.jsonl"
+        three_progress, _, three_transcript = run_case(
+            root, fake_bin, "three-model-consensus", "success",
+            extra_args=["--participants", "claude,codex,gemini"],
+            extra_env={"FAKE_AGY_CALL_LOG": str(agy_log)},
+        )
+        assert "CONSENSUS REACHED" in three_transcript
+        assert three_transcript.count("## Claude") == 1
+        assert three_transcript.count("## Codex") == 1
+        assert three_transcript.count("## Gemini") == 1
+        agreed_body = three_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        assert "Claude (agreed):" in agreed_body and "Codex (agreed):" in agreed_body and "Gemini (agreed):" in agreed_body
+        three_manifest = json.loads((root / "three-model-consensus.progress.md.protocol.json").read_text())
+        assert three_manifest["participants"] == ["Claude", "Codex", "Gemini"]
+        assert three_manifest["consensus_required_consecutive_agreements"] == 3
+        assert three_manifest["stall_adjacent_no_progress_reports"] == 3
+        assert three_manifest["model_selection"]["models"]["gemini"]["model"] == "gemini-4-neon-xhigh"
+        agy_first_args = json.loads(agy_log.read_text().splitlines()[0])["argv"]
+        assert agy_first_args[agy_first_args.index("--model") + 1] == "gemini-4-neon-xhigh"
+        assert "--effort" not in agy_first_args
+        assert "--disable-slash-commands" in agy_first_args
+
+        # Explicit CONSENSUS_GEMINI_EFFORT passes --effort to agy.
+        agy_eff_log = root / "gemini-effort-agy.jsonl"
+        run_case(
+            root, fake_bin, "gemini-explicit-effort", "success",
+            extra_args=["--participants", "claude,gemini"],
+            extra_env={"FAKE_AGY_CALL_LOG": str(agy_eff_log),
+                       "CONSENSUS_GEMINI_MODEL": "gemini-4-neon-high",
+                       "CONSENSUS_GEMINI_EFFORT": "xhigh"},
+        )
+        eff_args = json.loads(agy_eff_log.read_text().splitlines()[0])["argv"]
+        assert eff_args[eff_args.index("--model") + 1] == "gemini-4-neon-high"
+        assert eff_args[eff_args.index("--effort") + 1] == "xhigh"
+
+        # 3-model consensus is unanimous: 2 AGREE + 1 DISAGREE does not stop early.
+        agy_count = root / "disagree-once.count"
+        _, _, unanimous_transcript = run_case(
+            root, fake_bin, "three-model-unanimous", "success", max_rounds=2,
+            extra_args=["--participants", "claude,codex,gemini"],
+            extra_env={"FAKE_AGY_MODE": "disagree_once", "FAKE_AGY_COUNT_FILE": str(agy_count)},
+        )
+        assert "CONSENSUS REACHED" in unanimous_transcript
+        assert unanimous_transcript.count("## Gemini") == 2
+
+        # 3-model stall requires 3 adjacent DISAGREE/NONE reports.
+        stalled3_progress, _, stalled3_transcript = run_case(
+            root, fake_bin, "three-model-stalled", "stalled", max_rounds=2,
+            extra_args=["--participants", "claude,codex,gemini"],
+            extra_env={"FAKE_AGY_MODE": "stalled"},
+        )
+        assert "Three adjacent completed participant reports made no progress." in stalled3_progress
+        assert "NO CONSENSUS — STALLED" in stalled3_transcript
+        assert stalled3_transcript.count("## Claude") == 1
+        assert stalled3_transcript.count("## Codex") == 1
+        assert stalled3_transcript.count("## Gemini") == 1
+
+        # 2-model subset without Claude uses first participant (Codex) for synthesis.
+        cg_progress, _, cg_transcript = run_case(
+            root, fake_bin, "codex-gemini-synth", "success", synthesize=True,
+            extra_args=["--participants", "codex,gemini"],
+        )
+        assert "Codex synthesis completed" in cg_progress
+        assert "Mock Codex synthesis." in cg_transcript
+        assert not (root / "codex-gemini-synth.progress.md.claude-stream.jsonl").exists()
+
+        # --synthesizer gemini runs Gemini synthesis + same-session recovery.
+        gsynth_log = root / "gemini-synth-recovery.jsonl"
+        gsynth_progress, _, gsynth_transcript = run_case(
+            root, fake_bin, "gemini-synth-recover", "success", synthesize=True,
+            extra_args=["--participants", "codex,gemini", "--synthesizer", "gemini",
+                        "--claude-turn-timeout", "2", "--claude-recovery-timeout", "6"],
+            extra_env={"FAKE_AGY_MODE": "synthesis_recover", "FAKE_AGY_CALL_LOG": str(gsynth_log)},
+        )
+        assert "Gemini synthesis recovered" in gsynth_progress
+        assert "Mock Gemini synthesis recovered." in gsynth_transcript
+        gsynth_calls = [json.loads(line) for line in gsynth_log.read_text().splitlines() if json.loads(line)["synthesis"]]
+        assert len(gsynth_calls) == 2 and "--conversation" in gsynth_calls[1]["argv"]
+        assert not gsynth_calls[1]["creates_files"]
+
+        # Gemini transport parity: compression recovery, subagent filtering,
+        # Unicode line separators, flat resumed context, and terminal error rejection.
+        gcomp_progress, _, gcomp_transcript = run_case(
+            root, fake_bin, "gemini-oversize", "success",
+            extra_args=["--participants", "claude,gemini"],
+            extra_env={"FAKE_AGY_MODE": "oversize_once"},
+        )
+        assert "byte delivery limit" in gcomp_progress and "CONSENSUS REACHED" in gcomp_transcript
+
+        gsub_progress, _, gsub_transcript = run_case(
+            root, fake_bin, "gemini-subagent", "success",
+            extra_args=["--participants", "claude,gemini", "--subagents", "2"],
+            extra_env={"FAKE_AGY_MODE": "subagent_stream"},
+        )
+        assert "CONSENSUS REACHED" in gsub_transcript and "SUBAGENT-LEAK" not in gsub_progress + gsub_transcript
+
+        gsep_progress, _, gsep_transcript = run_case(
+            root, fake_bin, "gemini-separators", "success",
+            extra_args=["--participants", "claude,gemini"],
+            extra_env={"FAKE_AGY_MODE": "line_separators"},
+        )
+        assert "invalid report" not in gsep_progress and "x\u2028y\u2029z\x85w" in gsep_transcript
+
+        gerr_progress, _, gerr_transcript = run_case(
+            root, fake_bin, "gemini-terminal-error", "success", expected_code=1,
+            extra_args=["--participants", "claude,gemini"],
+            extra_env={"FAKE_AGY_MODE": "terminal_error"},
+        )
+        assert "simulated gemini failure" in gerr_progress and "CONSENSUS REACHED" not in gerr_transcript
+
+        agy_ctx_log = root / "gemini-context.jsonl"
+        run_case(
+            root, fake_bin, "gemini-flat-context", "disagree", max_rounds=3,
+            extra_args=["--participants", "claude,gemini", "--context", str(large_context)],
+            extra_env={"FAKE_AGY_MODE": "disagree", "FAKE_AGY_CALL_LOG": str(agy_ctx_log)},
+        )
+        g_records = [json.loads(line) for line in agy_ctx_log.read_text().splitlines()]
+        assert len(g_records) == 3 and g_records[0]["prompt_length"] > 1_200_000
+        assert all(r["prompt_length"] < 20_000 for r in g_records[1:])
+        assert all("--conversation" in r["argv"] for r in g_records[1:])
+
+        # --list-providers detects authenticated subscriptions offline.
+        listed = json.loads(subprocess.run(
+            [str(RUNNER), "--list-providers"], env=offline_env,
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout)
+        assert listed["available_participants"] == ["Claude", "Codex", "Gemini"]
+        unauth_env = dict(offline_env, FAKE_AGY_AUTH="unauthenticated")
+        listed_unauth = json.loads(subprocess.run(
+            [str(RUNNER), "--list-providers"], env=unauth_env,
+            capture_output=True, text=True, check=True, timeout=15,
+        ).stdout)
+        assert listed_unauth["available_participants"] == ["Claude", "Codex"]
+        assert listed_unauth["providers"]["gemini"]["available"] is False
+
+        # Invalid multi-participant CLI combinations fail with exit 2.
+        for bad_args in (
+            ["--participants", "claude", "--no-save", "q"],
+            ["--participants", "claude,codex,gemini,claude", "--no-save", "q"],
+            ["--participants", "codex,gemini", "--first", "claude", "--no-save", "q"],
+            ["--participants", "codex,gemini", "--synthesizer", "claude", "--no-save", "q"],
+            ["--gemini-timeout", "0", "--no-save", "q"],
+        ):
+            bad_proc = subprocess.run(
+                [str(RUNNER), *bad_args], capture_output=True, text=True,
+                env=offline_env, cwd=root, timeout=15,
+            )
+            assert bad_proc.returncode == 2, (bad_args, bad_proc.returncode, bad_proc.stderr)
 
         # Stream silence during synthesis recovery is logged like every other phase.
         slow_progress, _, slow_transcript = run_case(

@@ -1710,5 +1710,194 @@ class ShutdownLatchTests(RunnerCase):
             self.assertTrue(pending(ValueError("invalid report")))
 
 
+class GeminiStreamTests(RunnerCase):
+    def test_incremental_text_deltas_assemble_and_observe_checkpoints(self):
+        seen = []
+        session = {"id": None}
+        observer = self.helper("stream_observer")("Gemini", checkpoint_report=seen.append, session=session)
+        cid = "00000000-0000-4000-8000-000000000099"
+        body = report()
+        mid = len(body) // 2
+        for event in (
+            {"event": "init", "conversation_id": cid, "init": {"tools": []}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 2, "state": "ACTIVE",
+                "step_type": "agent_response", "text_delta": body[:mid],
+            }},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 2, "state": "DONE",
+                "step_type": "agent_response", "text_delta": body[mid:],
+            }},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": body}},
+        ):
+            observer("stdout", json.dumps(event) + "\n")
+        self.assertEqual(session["id"], cid)
+        self.assertGreaterEqual(len(seen), 1)
+        self.assertEqual(self.helper("gemini_answer")(observer.collected_stdout()), body)
+
+    def test_subagent_info_steps_are_ignored_for_checkpoints_and_reports(self):
+        seen = []
+        observer = self.helper("stream_observer")("Gemini", checkpoint_report=seen.append)
+        parent = report()
+        leak = checkpoint("NEW: CHILD-LEAK") + "\nCHILD-LEAK\nVERDICT: DISAGREE"
+        for event in (
+            {"event": "step_update", "step_update": {
+                "step_index": 1, "state": "DONE", "step_type": "agent_response",
+                "text_delta": leak, "subagent_info": {"subagents": [{"role": "child"}]},
+            }},
+            {"event": "step_update", "step_update": {
+                "step_index": 2, "state": "DONE", "step_type": "agent_response",
+                "text_delta": parent,
+            }},
+            {"event": "result", "result": {"status": "SUCCESS", "response": ""}},
+        ):
+            observer("stdout", json.dumps(event) + "\n")
+        self.assertTrue(seen)
+        self.assertTrue(all("CHILD-LEAK" not in cp["new_results"] for cp in seen))
+        self.assertEqual(self.helper("gemini_answer")(observer.collected_stdout()), parent)
+
+    def test_changed_conversation_id_is_rejected(self):
+        session = {"id": "00000000-0000-4000-8000-000000000010"}
+        observer = self.helper("stream_observer")("Gemini", session=session)
+        with self.assertRaisesRegex(RuntimeError, "changed its stable research session"):
+            observer("stdout", json.dumps({
+                "event": "init", "conversation_id": "00000000-0000-4000-8000-000000000011",
+            }) + "\n")
+
+    def test_non_success_terminal_statuses_are_rejected(self):
+        for status in ("ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"):
+            with self.subTest(status=status):
+                observer = self.helper("stream_observer")("Gemini")
+                observer("stdout", json.dumps({
+                    "event": "result",
+                    "result": {"status": status, "response": report(), "error": "boom"},
+                }) + "\n")
+                with self.assertRaisesRegex(RuntimeError, "terminal failure"):
+                    self.helper("gemini_answer")(observer.collected_stdout())
+
+    def test_unicode_line_separators_in_gemini_report_are_preserved(self):
+        body = report(body="Line\u2028break\u2029next\x85end.")
+        observer = self.helper("stream_observer")("Gemini")
+        observer("stdout", json.dumps({
+            "event": "result", "result": {"status": "SUCCESS", "response": body},
+        }, ensure_ascii=False) + "\n")
+        self.assertEqual(self.helper("gemini_answer")(observer.collected_stdout()), body)
+
+    def test_run_gemini_passes_effort_only_on_explicit_override(self):
+        calls = []
+
+        def fake_stream(cmd, env, timeout, **kwargs):
+            calls.append((cmd, kwargs.get("stdin_text")))
+            obs = kwargs["text_observer"]
+            cid = "00000000-0000-4000-8000-000000000077"
+            obs("stdout", json.dumps({"event": "init", "conversation_id": cid}) + "\n")
+            obs("stdout", json.dumps({"event": "result", "result": {
+                "conversation_id": cid, "status": "SUCCESS", "response": report(),
+            }}) + "\n")
+            return 0, "", ""
+
+        with mock.patch.object(self.runner, "_run_streaming", side_effect=fake_stream):
+            with mock.patch.object(self.runner, "GEMINI_EFFORT_EXPLICIT", False):
+                session = {"id": None}
+                self.helper("run_gemini")("prompt 1", session=session)
+                self.helper("run_gemini")("prompt 2", session=session)
+            with mock.patch.object(self.runner, "GEMINI_EFFORT_EXPLICIT", True), \
+                    mock.patch.object(self.runner, "GEMINI_EFFORT", "high"):
+                self.helper("run_gemini")("prompt 3", session={"id": None})
+        self.assertNotIn("--effort", calls[0][0])
+        self.assertNotIn("--conversation", calls[0][0])
+        self.assertEqual(json.loads(calls[0][1])["message"]["content"], "prompt 1")
+        self.assertIn("--conversation", calls[1][0])
+        self.assertEqual(calls[2][0][calls[2][0].index("--effort") + 1], "high")
+
+
+class MultiParticipantAndPromptingTests(RunnerCase):
+    def test_gemini_and_per_turn_claude_thinking_defaults(self):
+        self.assertEqual(self.runner.DEFAULT_GEMINI_MODEL, "gemini-4-neon-xhigh")
+        self.assertEqual(self.runner.CLAUDE_TRANCHE_THINK, 42000)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(self.runner, "GEMINI_MODEL", "gemini-4-neon-xhigh"), \
+                mock.patch.object(self.runner, "GEMINI_EFFORT", "xhigh"):
+            models = self.helper("resolve_models")()["models"]
+        self.assertEqual(models["gemini"]["model"], "gemini-4-neon-xhigh")
+        self.assertEqual(models["gemini"]["effort"], "xhigh")
+        self.assertEqual(models["gemini"]["source"], "skill default: gemini-4-neon-xhigh")
+
+    def test_parse_participants_spec_supports_two_three_aliases_and_overrides(self):
+        parse = self.helper("parse_participants_spec")
+        self.assertEqual(parse("claude,codex"), (["Claude", "Codex"], {}))
+        self.assertEqual(parse("claude,openai,agy"), (["Claude", "Codex", "Gemini"], {}))
+        self.assertEqual(
+            parse("codex:gpt-6.2-astra:high,gemini:gemini-4-neon-high"),
+            (["Codex", "Gemini"], {
+                "Codex": {"model": "gpt-6.2-astra", "effort": "high"},
+                "Gemini": {"model": "gemini-4-neon-high"},
+            }),
+        )
+        for bad in ("", "claude", "claude,claude", "claude,codex,gemini,claude", "claude,unknown"):
+            with self.subTest(spec=bad):
+                with self.assertRaises(ValueError):
+                    parse(bad)
+
+    def test_interactive_prompt_selects_authenticated_models_and_overrides(self):
+        prompt_fn = self.helper("prompt_user_for_participants")
+        subs = {
+            "providers": {
+                "claude": {"participant": "Claude", "available": True, "auth_detail": "max",
+                           "default_model": "claude-opus-5-5", "default_effort": "xhigh"},
+                "codex": {"participant": "Codex", "available": True, "auth_detail": "ChatGPT",
+                          "default_model": "gpt-6.2-sol", "default_effort": "xhigh"},
+                "gemini": {"participant": "Gemini", "available": True, "auth_detail": "90% left",
+                           "default_model": "gemini-4-neon-xhigh", "default_effort": "xhigh"},
+            }
+        }
+        answers = iter(["1,2,3", "gemini=gemini-4-neon-high:high"])
+        buf = io.StringIO()
+        chosen, overrides = prompt_fn(subs, input_fn=lambda: next(answers), output=buf)
+        self.assertEqual(chosen, ["Claude", "Codex", "Gemini"])
+        self.assertEqual(overrides, {"Gemini": {"model": "gemini-4-neon-high", "effort": "high"}})
+
+        # Rejects unavailable provider.
+        subs_two = {
+            "providers": {
+                "claude": subs["providers"]["claude"],
+                "codex": subs["providers"]["codex"],
+                "gemini": dict(subs["providers"]["gemini"], available=False, auth_detail="not logged in"),
+            }
+        }
+        bad_answers = iter(["claude,gemini", ""])
+        with self.assertRaisesRegex(ValueError, "active subscription"):
+            prompt_fn(subs_two, input_fn=lambda: next(bad_answers), output=io.StringIO())
+
+        # Fails cleanly when fewer than 2 subscriptions exist.
+        subs_one = {
+            "providers": {
+                "claude": subs["providers"]["claude"],
+                "codex": dict(subs["providers"]["codex"], available=False),
+                "gemini": dict(subs["providers"]["gemini"], available=False),
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "at least 2"):
+            prompt_fn(subs_one, input_fn=lambda: "1,2", output=io.StringIO())
+
+    def test_three_model_prompt_lists_both_peers_and_resumes_from_own_last_turn(self):
+        build = self.helper("build_prompt")
+        turns = [
+            {"who": "Claude", "text": "C1"},
+            {"who": "Codex", "text": "X1"},
+            {"who": "Gemini", "text": "G1"},
+        ]
+        resumed = build(
+            "Claude", ["Codex", "Gemini"], "Q?", turns, False, "DOC",
+            resumed=True, participants=["Claude", "Codex", "Gemini"],
+        )
+        self.assertIn("one of three AI systems (Claude)", resumed)
+        self.assertIn("Codex and Gemini", resumed)
+        self.assertIn("three adjacent completed no-progress", resumed)
+        self.assertNotIn("C1", resumed)
+        self.assertIn("X1", resumed)
+        self.assertIn("G1", resumed)
+
+
 if __name__ == "__main__":
     unittest.main()

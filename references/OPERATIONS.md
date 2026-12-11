@@ -10,12 +10,11 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
 
 - `debate.md`: atomic Markdown transcript and final synthesis;
 - `debate.progress.md`: fsynced human-readable event/status log;
-- `debate.progress.md.claude-stream.jsonl`: private fsynced raw Claude stream
-  journal;
-- `debate.progress.md.codex-stream.jsonl`: private fsynced raw Codex stream
-  journal;
-- `debate.progress.md.protocol.json`: runner identity, protocol version, and
-  enforced deadlines.
+- `debate.progress.md.<participant>-stream.jsonl`: one private fsynced raw
+  stream journal per active participant (`.claude-stream.jsonl`,
+  `.codex-stream.jsonl`, `.gemini-stream.jsonl`);
+- `debate.progress.md.protocol.json`: runner identity, active participants,
+  protocol version, and enforced deadlines.
 
 Reserve the entire artifact namespace before mutation or provider calls. Paths
 must be disjoint after canonicalization and same-inode checks; transcript,
@@ -49,6 +48,12 @@ of each retained read chunk, subject to the documented resource limits.
 
 Codex transport uses its documented JSONL events and targeted session resumption;
 see the [official non-interactive CLI documentation](https://learn.chatgpt.com/docs/non-interactive-mode).
+Gemini transport uses Antigravity CLI (`agy --input-format stream-json --output-format stream-json --disable-slash-commands`)
+with prompts delivered on stdin as single-line NDJSON `user` events and targeted
+session resumption via `--conversation <conversation_id>`. Incremental `text_delta`
+fragments on `agent_response` steps are assembled per `step_index` for live
+checkpoint observation, `subagent_info` steps are ignored as parent reports, and
+only terminal `result` events with `status == "SUCCESS"` are accepted.
 
 All new main artifacts use private mode `0600`, including the transcript,
 progress log, both journals, and manifest. Atomic writes use unique exclusively
@@ -111,12 +116,12 @@ refers to stream activity.
 
 ### Live-call and recovery limits
 
-Every live research or synthesis call for either participant is capped at 3600
-seconds by default, regardless of ongoing activity. The legacy
-`--claude-turn-timeout` option configures this common cap. `--codex-timeout`
-defaults to the common cap, so raising the cap raises both. When given, it must
-be positive and is capped by the common live-call limit; zero does not mean
-unlimited.
+Every live research or synthesis call for any active participant is capped at
+3600 seconds by default, regardless of ongoing activity. The legacy
+`--claude-turn-timeout` option configures this common cap. Both `--codex-timeout`
+and `--gemini-timeout` default to the common cap, so raising the cap raises all
+participants. When given, each must be positive and is capped by the common
+live-call limit; zero does not mean unlimited.
 
 With defaults, five silent intervals (3000 seconds) or two missed semantic
 deadlines (3600 seconds of ACTIVE work) can stop a call before or together with
@@ -235,6 +240,11 @@ The manifest records
   `parent_tool_use_id`. They stay in the raw journal but are ignored for
   checkpoints and reports: only top-level messages count.
   Tagged result/error frames are ignored too, without weakening root errors.
+- Gemini (`agy`) has no native CLI flag or permission action to deny or cap
+  `invoke_subagent`. Sub-agent prohibition (`N=0`) and concurrency cap (`N>0`)
+  are therefore prompt-enforced for Gemini, while `StreamObserver` and
+  `gemini_answer()` ignore `step_update` frames carrying `subagent_info` so
+  child work never becomes a parent checkpoint or report.
 - Sub-agent time counts against the same semantic checkpoint, stream-activity,
   and live-call clocks. The prompt asks for a checkpoint before and after each
   sub-agent batch and for tasks expected to finish within 10 minutes. A
@@ -247,34 +257,35 @@ ordinary tools. Shell/MCP access does not establish complete model-call isolatio
 
 ## Consensus and synthesis
 
-Consensus requires two consecutive valid completed reports with
-`VERDICT: AGREE`. Agreement on an unresolved question is agreement on the
-best-supported answer, not a claim of proof.
+Unanimous consensus requires N consecutive valid completed reports with
+`VERDICT: AGREE` across the N active participants (2 for a two-model debate, 3
+for a three-model debate). Agreement on an unresolved question is agreement on
+the best-supported answer, not a claim of proof.
 
-Stall detection follows adjacent completed reports across both participants,
-not a Claude-only sample: two adjacent `DISAGREE` reports with `new_results`
-equal to `NONE` or `NONE: reason` end normally with a stalled no-consensus
-outcome.
+Stall detection follows adjacent completed reports across all active
+participants: N adjacent `DISAGREE` reports with `new_results` equal to `NONE`
+or `NONE: reason` end normally with a stalled no-consensus outcome.
 Intervening substantive `NEW: facts` progress resets the count; an intervening
-`AGREE` report also breaks a `DISAGREE`/`NONE` sequence. Save both stalled
+`AGREE` report also breaks a `DISAGREE`/`NONE` sequence. Save all stalled
 reports before stopping. An invalid or failed call is not a completed report.
 
-After consensus, Claude synthesizes in a separate stable session, with the same
-semantic checkpoint, stream, and call-cap policies. Its internal completed
-report must contain a valid checkpoint, a substantive answer, and
-`VERDICT: AGREE`. Strip checkpoint and verdict only after validation for the
-displayed answer. Explicit dissent or missing controls cannot be published as
-an agreed synthesis.
+After consensus, the designated synthesizer (Claude when participating, else
+the first active participant; overridable via `--synthesizer`) synthesizes in a
+separate stable session, with the same semantic checkpoint, stream, and call-cap
+policies. Its internal completed report must contain a valid checkpoint, a
+substantive answer, and `VERDICT: AGREE`. Strip checkpoint and verdict only
+after validation for the displayed answer. Explicit dissent or missing controls
+cannot be published as an agreed synthesis.
 
 The synthesis prompt shows the literal `CHECKPOINT`/`END CHECKPOINT` block and
 ends by asking for it, since the validator accepts nothing looser.
 
 On synthesis failure, make one bounded same-session report-recovery attempt,
 then fall back to a substantive agreed answer if recovery fails. The fallback,
-also used by `--no-synthesize`, is both final agreeing reports, each labelled
-with its author: the last report alone is often a short endorsement of the
-other. Bare verdict-only text cannot become an empty displayed answer. Retain
-the agreed content through recovery and fallback.
+also used by `--no-synthesize`, is all N final agreeing reports, each labelled
+with its author: the last report alone is often a short endorsement of peers.
+Bare verdict-only text cannot become an empty displayed answer. Retain the
+agreed content through recovery and fallback.
 
 ## Report size and compression
 
@@ -390,29 +401,39 @@ Prompts and context reach both CLIs through stdin. A question supplied
 positionally to the runner itself remains visible in its command line. No
 private diagnostic material should enter public source or release artifacts.
 
-## Fixed models and overrides
+## Fixed models, subscriptions, and overrides
 
-Defaults are fixed `claude-opus-5-5`/`xhigh` and `gpt-6.2-sol`/`xhigh`.
-No dynamic model-documentation fetch occurs by default. Do not substitute
-machine/app defaults, older models, or cheaper models silently. Do not alter
-unrelated local configuration.
+Defaults are fixed `claude-opus-5-5`/`xhigh`, `gpt-6.2-sol`/`xhigh`, and
+`gemini-4-neon-xhigh` (`agy` slug encodes `xhigh`). No dynamic
+model-documentation fetch occurs by default. Do not substitute machine/app
+defaults, older models, or cheaper models silently. Do not alter unrelated
+local configuration.
 
 Per-run `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CLAUDE_EFFORT`,
-`CONSENSUS_CODEX_MODEL`, and `CONSENSUS_CODEX_REASONING_EFFORT` remain supported.
-`--resolve-models` prints the fixed/overridden selection without starting a
-participant. The manifest records IDs, efforts, provenance, protocol version,
-and effective limits. Model and effort provenance are separate fields
-(`source`, `effort_source`), so an effort-only override is not reported as a
-skill default. Freeze this selection through research, recovery,
-compression, and synthesis. CLI rejection is surfaced, not permission to
-downgrade.
+`CONSENSUS_CODEX_MODEL`, `CONSENSUS_CODEX_REASONING_EFFORT`,
+`CONSENSUS_GEMINI_MODEL`, `CONSENSUS_GEMINI_EFFORT`, and inline
+`--participants provider[:model[:effort]]` overrides are supported.
+For Gemini (`agy`), `--effort` is passed only when an explicit effort override
+is supplied, avoiding CLI errors on effort-suffixed or fixed-effort slugs.
 
-The `--think` budget is aggregate across fresh and resumed Claude research
-tranches and the initial synthesis call. Each call is separately capped by
-`--claude-tranche-think`; recovery calls disable thinking and consume none of
-the aggregate budget. With the defaults (42000 and 7000) the budget covers six
-Claude calls. A later call runs with thinking disabled, and the progress log
-records `Claude thinking disabled for this call`.
+`--list-providers` probes installed CLIs (`claude auth status`,
+`codex login status`, `agy usage`) with bounded timeouts to report active
+subscriptions as JSON. Interactive TTY runs without `--participants` (or with
+`--pick`) prompt the user to select 2 or 3 authenticated providers and optional
+overrides. `--resolve-models` prints the fixed/overridden selection without
+probing subscriptions or starting a participant. The manifest records active
+participants, synthesizer, consensus/stall counts, IDs, efforts, provenance
+(`source`, `effort_source`), protocol version, and effective limits. Freeze
+this selection through research, recovery, compression, and synthesis. CLI
+rejection is surfaced, not permission to downgrade; an immediate turn-1 Claude
+non-zero exit with zero stream events fails fast without wasting a `--resume`
+recovery call.
+
+The `--think` budget is per Claude research turn and initial synthesis call
+(default 42000), separately capped by `--claude-tranche-think` (default 42000);
+recovery calls disable thinking. If thinking is explicitly disabled (`--think 0`
+or `--claude-tranche-think 0`), the progress log records
+`Claude thinking disabled for this call`.
 
 ### Strict metadata parsing
 
