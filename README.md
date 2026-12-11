@@ -49,8 +49,9 @@ Claude/Gemini's N-agent limits remain prompt instructions.
 
 ## Install one authoritative checkout
 
-Choose one checkout as the sole source of truth. Codex, Claude, and the command
-on `PATH` must all use symlinks into it; do not maintain deployed copies.
+Choose one checkout as the sole source of truth. Codex, Claude, Antigravity
+(`agy`), and the command on `PATH` must all use symlinks into it; do not
+maintain deployed copies.
 
 ```bash
 CONSENSUS_REPO=/absolute/path/to/consensus-skill
@@ -62,9 +63,10 @@ python3 scripts/test_consensus.py
 ```
 
 Before creating the links, move any existing regular files or directories at
-the three target paths to a timestamped archive **outside**
-`~/.codex/skills`, `~/.claude/skills`, and `~/.local/bin`. Backups inside those
-live discovery roots can still be mistaken for installed skills or commands.
+the four target paths to a timestamped archive **outside**
+`~/.codex/skills`, `~/.claude/skills`, `~/.gemini/config/skills`, and
+`~/.local/bin`. Backups inside those live discovery roots can still be mistaken
+for installed skills or commands.
 Leave a symlink that already resolves to the authoritative checkout in place;
 inspect and replace a stale or broken symlink. The `ln -s` commands below
 intentionally refuse to overwrite an existing target. Do not use `ln -sfn` to
@@ -91,14 +93,16 @@ Verify that every entry point resolves into the authoritative checkout:
 ```bash
 test -L ~/.codex/skills/consensus
 test -L ~/.claude/skills/consensus
+test -L ~/.gemini/config/skills/consensus
 test -L ~/.local/bin/consensus
 python3 -c 'import os,sys; print(*(os.path.realpath(p) for p in sys.argv[1:]), sep="\n")' \
   ~/.codex/skills/consensus \
   ~/.claude/skills/consensus \
+  ~/.gemini/config/skills/consensus \
   ~/.local/bin/consensus
 ```
 
-To update later, pull the authoritative checkout. All three symlinks immediately
+To update later, pull the authoritative checkout. All four symlinks immediately
 use the updated files:
 
 ```bash
@@ -181,11 +185,11 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 
 ## Durability and convergence
 
-Both participants stream into separate runner-owned private fsynced journals.
-Each keeps one stable research session across normal bounded tranches and
-report recovery. Synthesis uses its own stable session.
+All active participants (2 or 3) stream into separate runner-owned private
+fsynced journals. Each keeps one stable research session across normal bounded
+tranches and report recovery. Synthesis uses its own stable session.
 
-Three independent monitors apply to both participants:
+Three independent monitors apply to every active participant:
 
 - Semantic progress: emit a six-field checkpoint at least every 1800 seconds
   of ACTIVE work; two consecutive missed semantic deadlines stop the work.
@@ -209,24 +213,27 @@ Every completed participant report must begin with exactly one six-field
 no lowercase spelling or surrounding spaces. `new_results` must be
 `NONE`, `NONE: reason`, or `NEW: concrete facts`. The checkpoint and verdict
 must describe the same completed report; earlier commentary cannot override it.
-Two adjacent completed `DISAGREE`/`NONE` reports from either participant end
-with a stalled no-consensus outcome; substantive progress resets the count and
-both stalled reports remain saved. Transport failure is not semantic disagreement.
+N adjacent completed `DISAGREE`/`NONE` reports across the N active participants
+end with a stalled no-consensus outcome; substantive progress resets the count
+and all stalled reports remain saved. Transport failure is not semantic disagreement.
 
-Consensus requires two consecutive valid completed `AGREE` reports. Agreement
-that a question remains unresolved is agreement on the answer, not a proof.
-After consensus, Claude synthesizes the agreed answer with an internal
-checkpoint and `VERDICT: AGREE`; those controls are validated, then stripped
-for display. Invalid or dissenting synthesis receives bounded same-session
-recovery, then falls back to a substantive agreed answer if necessary. An empty
-verdict-only report is not a deliverable.
+Unanimous consensus requires N consecutive valid completed `AGREE` reports
+across the N active participants (2 for a two-model debate, 3 for a three-model
+debate). Agreement that a question remains unresolved is agreement on the
+answer, not a proof. After consensus, the designated synthesizer (Claude if
+participating, else the first active participant; overridable with
+`--synthesizer`) synthesizes the agreed answer with an internal checkpoint and
+`VERDICT: AGREE`; those controls are validated, then stripped for display.
+Invalid or dissenting synthesis receives bounded same-session recovery, then
+falls back to all N final agreeing reports if necessary. An empty verdict-only
+report is not a deliverable.
 
 All process waits remain bounded after output EOF. Interruption cleanup must
 survive repeated cancellation, reap the owned active model process group, and
 drain the termination tail within its five-second budget and stream guard. See
 [operations](references/OPERATIONS.md) for the checkpoint schema and boundaries.
 
-The runner forwards its generated participant prompts and context to both model
+The runner forwards its generated participant prompts and context to all model
 CLIs through stdin rather than command-line arguments. This avoids disclosing
 those generated prompts in process listings and avoids operating-system
 argument-size limits. As noted above, a question supplied positionally to the
@@ -246,12 +253,11 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
 
 - `debate.md`: atomic Markdown transcript and final synthesis;
 - `debate.progress.md`: fsynced human-readable event log;
-- `debate.progress.md.claude-stream.jsonl`: raw Claude stream journal, created
-  with mode `0600`;
-- `debate.progress.md.codex-stream.jsonl`: raw Codex stream journal, created
-  with mode `0600`;
-- `debate.progress.md.protocol.json`: runner identity, protocol version, and
-  enforced deadlines.
+- `debate.progress.md.<participant>-stream.jsonl`: one raw stream journal per
+  active participant (`.claude-stream.jsonl`, `.codex-stream.jsonl`,
+  `.gemini-stream.jsonl`), created with mode `0600`;
+- `debate.progress.md.protocol.json`: runner identity, active participants,
+  protocol version, and enforced deadlines.
 
 Before writing, the runner reserves disjoint paths for all artifacts and rejects
 canonical-path or native same-inode aliases, including fresh case-variant paths
@@ -302,11 +308,11 @@ publication.
 ## Data transmission, cost, and tool permissions
 
 A run sends the question, supplied context, and accumulated debate transcript to
-both the configured Claude and Codex providers. Do not provide material that
-their services are not authorized to receive. Calls may consume paid model usage
-under the authenticated CLI accounts.
+all active configured providers (Claude, Codex, and/or Gemini via `agy`). Do not
+provide material that their services are not authorized to receive. Calls may
+consume paid model usage under the authenticated CLI accounts.
 
-The debate permits both participants to use ordinary tools—including local
+The debate permits all active participants to use ordinary tools—including local
 files, web research, code execution, proof assistants, and computer algebra—
 subject to the permissions and approval settings of the installed CLIs. Those
 tools may modify files or external state when their existing permissions allow
@@ -356,8 +362,9 @@ python3 scripts/test_lifecycle.py
 git diff --check
 ```
 
-The acceptance suite uses temporary fake Claude and Codex executables. It makes
-no model calls, consumes no model credits, and requires no network access.
+The acceptance suite uses temporary fake Claude, Codex, and Antigravity (`agy`)
+executables. It makes no model calls, consumes no model credits, and requires
+no network access.
 The main suite invokes both helpers in addition to orchestrated cases and the
 interruption/parser checks. Current test counts are printed by the helpers and
 recorded in `PROJECT.md` for each release, rather than duplicated here.

@@ -10,8 +10,9 @@ this repository. The invariants in `PROJECT.md` are the public behavioral
 contract.
 
 This project develops the consensus harness itself. Do not invoke that harness
-recursively, start a Claude–Codex debate, or delegate to another model while
-working on it unless the maintainer explicitly asks for a live acceptance test.
+recursively, start a multi-model consensus debate, or delegate to another model
+while working on it unless the maintainer explicitly asks for a live acceptance
+test.
 Prefer the bundled offline suite, whose fake CLIs exercise orchestration without
 network access or model charges.
 

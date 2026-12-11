@@ -105,7 +105,7 @@ signals after the explicit completion boundary do not revise that decision.
 
 ## Output discipline
 
-Every Claude and Codex debate turn, and the synthesis, must return a compressed
+Every active participant's debate turn, and the synthesis, must return a compressed
 report of at most 40,000 output tokens. Preserve decisive arguments, proof
 steps, counterexamples, qualifications, and verdicts. Put longer supporting
 material in a project file and return its path.

@@ -38,7 +38,7 @@ rename or replace active artifacts. These checks do not isolate uncoordinated
 same-user filesystem mutation.
 
 The runner owns the open journal descriptors and fsyncs timestamped read chunks
-from both participants' stdout/stderr. Each JSONL record contains `timestamp`,
+from every active participant's stdout/stderr. Each JSONL record contains `timestamp`,
 `stream`, `line`, and `raw_b64`; `line` holds decoded chunk text, not necessarily a complete
 line or CLI event. One CLI event may span records, and one record may contain
 multiple events. Reassemble each stream's chunk text before parsing CLI events.
@@ -72,7 +72,7 @@ preserved during termination cannot restart the stopped work.
 
 ## Independent monitors
 
-Both participants use three distinct monitors. Traffic, semantic progress,
+All active participants use three distinct monitors. Traffic, semantic progress,
 transport completion, and overall round limits are not interchangeable.
 
 ### Semantic checkpoints
@@ -133,7 +133,7 @@ into an invented `DISAGREE` verdict.
 
 ## Checkpoint and report schema
 
-Both participants' completed reports must begin with `CHECKPOINT` and contain
+Every active participant's completed reports must begin with `CHECKPOINT` and contain
 exactly one coherent complete checkpoint, a nonempty substantive answer, and
 a final-line verdict:
 
@@ -381,7 +381,7 @@ provider-side session durability are outside the local owned-group guarantee.
 
 ## Privacy
 
-Both raw JSONL journals may contain:
+All active raw JSONL journals may contain:
 
 - full prompts and supplied documents;
 - tool calls and tool results;
@@ -466,7 +466,7 @@ Required regression areas include:
 - separate silence resets/cutoffs and activity-independent common call caps;
 - stable sessions across normal research tranches and bounded recovery;
 - coherent final checkpoint/verdict parsing, canonical progress states, and
-  stalls reset by intervening progress from either participant;
+  stalls reset by intervening progress from any active participant;
 - terminal-error rejection, nonempty agreed answers, synthesis control
   validation, same-session recovery, and substantive fallback;
 - EOF-before-exit, startup exceptions, repeated cancellation, leader-exits-first

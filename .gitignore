@@ -6,6 +6,7 @@ __pycache__/
 *.progress.md
 *.claude-stream.jsonl
 *.codex-stream.jsonl
+*.gemini-stream.jsonl
 .consensus-*
 *.protocol.json
 consensus_[0-9]*.md
