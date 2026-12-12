@@ -196,6 +196,25 @@ truncate the answer. Failed compression does not make an overlong report valid.
 - `--progress FILE`: fsynced Markdown event log path.
 - `--overwrite`: explicit existing-output reuse, never path collisions.
 - `--no-synthesize`: use all N final agreeing turns rather than a fresh synthesis.
+- `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256`) into private
+  `<progress>.pins.json` before any peer output is revealed in Round 1 (ordered
+  by `--participants`/`--first`; runner artifacts fenced by prompt, not an OS
+  filesystem sandbox).
+- `--danger-pass`: adversarial falsification mode; implies `--blind-pins`, checks
+  start-vs-end SHA-256 equality on every `--context` file, and requires at least
+  one structured `CLEAR`, `FIX`, or `BLOCKS` verdict line per report.
+- `--cold-reader`: after consensus and synthesis, runs an isolated fresh session
+  (withholding debate transcript, blind pins, and peer identities; runner
+  artifacts fenced by prompt; defaults to a non-synthesizer participant).
+  Incompatible with `--no-synthesize`; skipped if synthesis falls back to
+  peer-attributed agreed turns.
+- `--cold-reader-provider {claude,codex,gemini,agy}`: selects the cold-reader
+  provider (implies `--cold-reader`; may be a third provider outside
+  `--participants`).
+
+*(Credit: the blind Turn-0 pin, Danger Pass, and isolated cold-reader designs
+are adapted from Jacob Lettie and the Purity of Pure team's guide, Checkable by
+Design.)*
 
 ## Validation
 

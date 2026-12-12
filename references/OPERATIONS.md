@@ -14,11 +14,17 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
   stream journal per active participant (`.claude-stream.jsonl`,
   `.codex-stream.jsonl`, `.gemini-stream.jsonl`);
 - `debate.progress.md.protocol.json`: runner identity, active participants,
-  protocol version, and enforced deadlines.
+  protocol version, and enforced deadlines;
+- `debate.progress.md.pins.json` (when `--blind-pins` or `--danger-pass` is set):
+  private `0600` record of all Phase-0 blind pins with full SHA-256 digests and
+  reveal state;
+- `debate.progress.md.cold-reader-stream.jsonl` (when `--cold-reader` is set):
+  dedicated private `0600` stream journal for the isolated cold-reader session.
 
 Reserve the entire artifact namespace before mutation or provider calls. Paths
 must be disjoint after canonicalization and same-inode checks; transcript,
-progress, both journals, and manifest must never alias. Default names are unique
+progress, all participant and cold-reader journals, pins record, and manifest
+must never alias. Default names are unique
 per run. Refuse existing outputs unless `--overwrite` explicitly authorizes
 reuse. That flag does not permit collisions, symlink redirection, or unrelated
 file replacement.
@@ -286,6 +292,50 @@ also used by `--no-synthesize`, is all N final agreeing reports, each labelled
 with its author: the last report alone is often a short endorsement of peers.
 Bare verdict-only text cannot become an empty displayed answer. Retain the
 agreed content through recovery and fallback.
+
+## Blind Turn-0 pins, Danger Pass, and isolated cold reader
+
+Three opt-in flags (adapted from practices in Jacob Lettie and the Purity of
+Pure team's guide *Checkable by Design*: blind hashed pins, adversarial danger
+passes, and isolated cold reads) strengthen epistemic independence without
+changing Protocol 3 durability, checkpointing, or recovery semantics:
+
+- **`--blind-pins`**: before Round 1, every active participant (in the active
+  `--participants` / `--first` order) files an independent Turn-0 pin in its own
+  stable session with zero peer output shown. Phase 0 is classified as research
+  (respecting `--subagents N` when set), and every Phase-0 prompt explicitly
+  fences runner artifact paths for both parent and sub-agents. Each pin's full
+  UTF-8 SHA-256 and body SHA-256 are logged immediately to `debate.progress.md`
+  and persisted atomically to private (`0600`) `debate.progress.md.pins.json`
+  before the next step. Blind pins never satisfy unanimous consensus or stall
+  detection on their own; Round 1 always runs once all N pins are revealed,
+  delivering every peer's hashed blind pin on each participant's first post-pin
+  turn without repeating documents or that participant's own pin. As with native
+  delegation controls, artifact fencing is prompt- and session-enforced (not an
+  OS filesystem sandbox), since provider processes run under the same OS account.
+- **`--danger-pass`**: implies `--blind-pins`, computes raw-byte SHA-256 hashes
+  for every `--context` file before launch (binding prompts, manifest, and
+  transcript to exact versions, disambiguating duplicate basenames), checks
+  start-vs-end SHA-256 equality at completion using the same lookup path (printing
+  an explicit warning to `stderr` even under `--no-save` on mismatch or
+  unreadable target; endpoint equality does not rule out a transient mid-run edit
+  and restore), and enforces an adversarial falsification mandate whose validator
+  requires at least one structured verdict line (`<Part>: CLEAR|FIX|BLOCKS <finding>`
+  or `CLEAR|FIX|BLOCKS: <finding>`) in every completed report body.
+- **`--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`**: after
+  consensus and a successful synthesis (incompatible with `--no-synthesize`, and
+  skipped with an explicit `SKIPPED` audit entry if synthesis fails and falls
+  back to peer-attributed `agreed_turns()`), launches a fresh isolated session
+  (default: first participant other than the synthesizer; or an explicit provider
+  including a third provider outside `--participants`) streaming into its own
+  private `.cold-reader-stream.jsonl` journal with `subagents=0`. It receives
+  only the original question, `--context` documents, candidate synthesis, and a
+  prompt fence listing runner artifact paths; debate transcript, blind pins, and
+  peer identities are withheld. Isolation is prompt- and session-enforced (not an
+  OS filesystem sandbox). If consensus is not reached, the cold reader is skipped.
+  Cold-reader failure after bounded recovery (respecting the two-miss semantic
+  latch) is recorded without discarding the agreed answer, and interruptions
+  during cold reading preserve the agreed answer in the saved snapshot.
 
 ## Report size and compression
 

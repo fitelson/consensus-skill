@@ -181,7 +181,20 @@ Run `consensus --help` for the complete CLI reference. Important options are:
   (default: Claude if participating, else first participant);
 - `--no-synthesize`: return all N final agreeing turns without a fresh synthesis;
 - `--no-save`: do not write the Markdown transcript; the progress log, private
-  journals for all active participants, and protocol manifest are still written.
+  journals for all active participants, and protocol manifest are still written;
+- `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256`) to private
+  `<progress>.pins.json` before any peer output is revealed in Round 1;
+- `--danger-pass`: adversarial falsification mode; implies `--blind-pins`,
+  checks start-vs-end SHA-256 equality on `--context` files, and requires
+  structured `CLEAR`, `FIX`, or `BLOCKS` verdict lines;
+- `--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`: after
+  consensus and synthesis, runs an isolated fresh session (withholding the
+  debate transcript, blind pins, and peer identities; incompatible with
+  `--no-synthesize`) to audit the final answer.
+
+The `--blind-pins`, `--danger-pass`, and `--cold-reader` options are adapted
+from ideas in Jacob Lettie and the Purity of Pure team's guide, *Checkable by
+Design*.
 
 ## Durability and convergence
 

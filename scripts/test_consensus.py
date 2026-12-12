@@ -34,7 +34,10 @@ if sys.argv[1:3] == ["auth", "status"]:
 mode = os.environ.get("FAKE_CLAUDE_MODE", "success")
 recovery = os.environ.get("CLAUDE_CODE_DISABLE_THINKING") == "1"
 prompt = sys.stdin.read()
-is_synthesis = "FINAL AGREED ANSWER:" in prompt
+is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
+is_cold_reader = "COLD READER AUDIT:" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt
+is_danger_pass = "Danger Pass" in prompt
 pid_file = os.environ.get("FAKE_CLAUDE_PID_FILE")
 if pid_file:
     with open(pid_file, "w", encoding="utf-8") as handle:
@@ -52,6 +55,9 @@ if mode in {"page_images", "large_page_image", "page_images_terminal_error"} and
 
 def answer(verdict, result):
     progress = "NONE: repeated search" if result == "none" else "NEW: " + result
+    dp_tag = "\nPart 1: FIX (verified in mock danger pass)." if (is_danger_pass and mode != "danger_missing_once") else ""
+    if mode == "danger_missing_once" and recovery:
+        dp_tag = "\nPart 1: FIX (added on recovery)."
     report = f"""CHECKPOINT
 elapsed: 1 second
 tentative_verdict: testing
@@ -62,7 +68,7 @@ token_cost: unavailable
 END CHECKPOINT
 
 Mock Claude report.
-{result}
+{result}{dp_tag}
 VERDICT: {verdict}"""
     print(json.dumps({
         "type": "assistant",
@@ -71,6 +77,8 @@ VERDICT: {verdict}"""
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": report}), flush=True)
 
 def plain(text):
+    if is_danger_pass and not any(tok in text for tok in ("CLEAR", "FIX", "BLOCKS")):
+        text = text + "\nPart 1: CLEAR (checked target)."
     text = "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\nnew_results: NEW: synthesis\ncurrent_obstruction: none\nnext_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n" + text + "\nVERDICT: AGREE"
     print(json.dumps({
         "type": "assistant",
@@ -85,6 +93,15 @@ if call_log:
             "argv": sys.argv[1:],
             "recovery": recovery,
             "synthesis": is_synthesis,
+            "cold_reader": is_cold_reader,
+            "blind_pin": is_blind_pin,
+            "danger_pass": is_danger_pass,
+            "sees_codex_pin": "--- Codex BLIND PIN" in prompt,
+            "sees_gemini_pin": "--- Gemini BLIND PIN" in prompt,
+            "sees_peer_text": ("Mock Codex report." in prompt or "Mock Gemini report." in prompt),
+            "sees_target_hash": "TARGET FILE SHA-256 HASHES" in prompt,
+            "sees_fence_notice": "FENCED RUNNER ARTIFACTS" in prompt,
+            "prompt": prompt if os.environ.get("FAKE_CLAUDE_LOG_PROMPT") == "1" else None,
             "prompt_length": len(prompt),
             "thinking_tokens": os.environ.get("MAX_THINKING_TOKENS"),
             "thinking_disabled": os.environ.get("CLAUDE_CODE_DISABLE_THINKING") == "1",
@@ -210,6 +227,8 @@ elif mode == "stalled":
     answer("DISAGREE", "none")
 elif mode == "disagree":
     answer("DISAGREE", "substantive continuing result")
+elif mode == "danger_missing_once":
+    answer("AGREE", "danger pass check")
 else:
     if mode == "page_images_terminal_error":
         print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True}), flush=True)
@@ -235,7 +254,10 @@ if sys.argv[1:3] == ["login", "status"]:
 out = sys.argv[sys.argv.index("-o") + 1]
 prompt = sys.stdin.read()
 mode = os.environ.get("FAKE_CODEX_MODE", "success")
-is_synthesis = "FINAL AGREED ANSWER:" in prompt
+is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
+is_cold_reader = "COLD READER AUDIT:" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt
+is_danger_pass = "Danger Pass" in prompt
 print(json.dumps({"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"}), flush=True)
 if mode == "activity":
     for _ in range(12):
@@ -247,8 +269,18 @@ if call_log:
         handle.write(json.dumps({
             "argv": sys.argv[1:],
             "prompt_length": len(prompt),
+            "synthesis": is_synthesis,
+            "cold_reader": is_cold_reader,
+            "blind_pin": is_blind_pin,
+            "danger_pass": is_danger_pass,
+            "sees_claude_pin": "--- Claude BLIND PIN" in prompt,
+            "sees_gemini_pin": "--- Gemini BLIND PIN" in prompt,
+            "sees_claude_turn": "--- Claude said ---" in prompt,
+            "sees_peer_text": ("Mock Claude report." in prompt or "Mock Gemini report." in prompt),
+            "sees_debate_transcript": "DEBATE TRANSCRIPT:" in prompt,
+            "sees_candidate": "CANDIDATE FINAL ANSWER TO AUDIT" in prompt,
             "subagent_rule": "- Sub-agents:" in prompt,
-            "recovery": "EXTERNAL RECOVERY TRANCHE" in prompt,
+            "recovery": "EXTERNAL RECOVERY TRANCHE" in prompt or "COLD READER RECOVERY:" in prompt,
             "creates_files": "write longer material to a project file" in prompt,
         }) + "\n")
 pid_file = os.environ.get("FAKE_CODEX_PID_FILE")
@@ -280,7 +312,16 @@ with open(out, "w", encoding="utf-8") as handle:
     if stalled:
         verdict = "VERDICT: DISAGREE"
     progress = "NONE: repeated search" if stalled else "NEW: independently checked answer"
-    report = f"CHECKPOINT\nelapsed: 1s\ntentative_verdict: testing\nnew_results: {progress}\ncurrent_obstruction: none\nnext_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\nMock Codex report.\n{verdict}\n"
+    dp_tag = "\nPart 1: CLEAR (codex danger pass)." if is_danger_pass else ""
+    report = f"CHECKPOINT\nelapsed: 1s\ntentative_verdict: testing\nnew_results: {progress}\ncurrent_obstruction: none\nnext_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\nMock Codex report.{dp_tag}\n{verdict}\n"
+    if is_cold_reader:
+        cr_verdict = "VERDICT: DISAGREE" if mode == "cold_reader_disagree" else "VERDICT: AGREE"
+        cr_body = "Mock Codex cold-reader audit." + ("\nPart 1: CLEAR (cold read)." if is_danger_pass else "")
+        report = (
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+            "new_results: NEW: cold read complete\ncurrent_obstruction: none\n"
+            f"next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n{cr_body}\n{cr_verdict}\n"
+        )
     if mode == "missing_checkpoint":
         report = "I endorse the answer.\nVERDICT: AGREE\n"
     if mode == "oversize_once" and "resume" not in sys.argv:
@@ -321,8 +362,13 @@ raw_stdin = sys.stdin.read().strip()
 msg = json.loads(raw_stdin.splitlines()[0]) if raw_stdin else {}
 prompt = msg.get("message", {}).get("content", "")
 mode = os.environ.get("FAKE_AGY_MODE", "success")
-is_synthesis = "FINAL AGREED ANSWER:" in prompt
-is_recovery = "EXTERNAL RECOVERY TRANCHE" in prompt or "SYNTHESIS RECOVERY:" in prompt
+is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
+is_cold_reader = "COLD READER AUDIT:" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt
+is_danger_pass = "Danger Pass" in prompt
+is_recovery = ("EXTERNAL RECOVERY TRANCHE" in prompt
+               or "SYNTHESIS RECOVERY:" in prompt
+               or "COLD READER RECOVERY:" in prompt)
 cid = "00000000-0000-4000-8000-000000000002"
 if "--conversation" in sys.argv:
     cid = sys.argv[sys.argv.index("--conversation") + 1]
@@ -334,7 +380,22 @@ if call_log:
             "argv": sys.argv[1:],
             "prompt_length": len(prompt),
             "synthesis": is_synthesis,
+            "cold_reader": is_cold_reader,
+            "blind_pin": is_blind_pin,
+            "danger_pass": is_danger_pass,
             "recovery": is_recovery,
+            "sees_claude_pin": "--- Claude BLIND PIN" in prompt,
+            "sees_codex_pin": "--- Codex BLIND PIN" in prompt,
+            "sees_claude_turn": "--- Claude said ---" in prompt,
+            "sees_codex_turn": "--- Codex said ---" in prompt,
+            "sees_peer_text": ("Mock Claude report." in prompt or "Mock Codex report." in prompt),
+            "sees_debate_transcript": "DEBATE TRANSCRIPT:" in prompt,
+            "sees_candidate": "CANDIDATE FINAL ANSWER TO AUDIT" in prompt,
+            "sees_context_doc": "SECRET-CONTEXT-DOC" in prompt,
+            "sees_participant_journal_name": any(
+                f".{p}-stream.jsonl" in prompt for p in ("claude", "codex", "gemini")
+            ),
+            "sees_neutral_journal_fence": ".*-stream.jsonl" in prompt,
             "subagent_rule": "- Sub-agents:" in prompt,
             "forbids_subagents": "delegate your role to a sub-agent" in prompt,
             "creates_files": "write longer material to a project file" in prompt
@@ -350,6 +411,8 @@ if pid_file:
 print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "tools": []}}), flush=True)
 
 if is_synthesis and mode == "synthesis_recover" and not is_recovery:
+    time.sleep(20)
+if is_cold_reader and mode == "cold_reader_recover" and not is_recovery:
     time.sleep(20)
 
 if mode == "interrupt" and not is_recovery:
@@ -378,6 +441,9 @@ if mode == "disagree_once":
         open(count_file, "w", encoding="utf-8").write(str(calls))
     verdict = "DISAGREE" if calls == 1 else "AGREE"
     progress = "NEW: round 1 objection" if calls == 1 else "NEW: round 2 agreement"
+elif is_cold_reader:
+    verdict = "DISAGREE" if mode == "cold_reader_disagree" else "AGREE"
+    progress = "NEW: cold reader audit findings"
 elif is_synthesis:
     verdict = "AGREE"
     progress = "NEW: gemini synthesis"
@@ -391,9 +457,14 @@ else:
     verdict = "AGREE"
     progress = "NEW: independently checked by gemini"
 
-body = "Mock Gemini synthesis recovered." if (is_synthesis and is_recovery) else (
-    "Mock Gemini synthesis." if is_synthesis else "Mock Gemini report."
-)
+if is_cold_reader:
+    body = "Mock Gemini cold-reader recovered." if is_recovery else "Mock Gemini cold-reader audit."
+else:
+    body = "Mock Gemini synthesis recovered." if (is_synthesis and is_recovery) else (
+        "Mock Gemini synthesis." if is_synthesis else "Mock Gemini report."
+    )
+if is_danger_pass:
+    body = body + "\nPart 1: CLEAR (gemini danger pass)."
 if mode == "oversize_once" and not is_recovery:
     body = "g" * 50000
 elif mode == "line_separators":
@@ -1420,6 +1491,317 @@ def main():
         assert len(calls) == 1 and not calls[0]["recovery"], calls
         assert "INTERRUPTED" in save.read_text(encoding="utf-8")
         assert_process_gone(model_pid)
+
+        # ------------------------------------------------------------------
+        # Feature tests: --blind-pins, --danger-pass, and --cold-reader
+        # ------------------------------------------------------------------
+        # 1. Three-model --blind-pins: every participant files an independent
+        #    hashed Turn-0 pin with zero peer exposure, Phase 0 never ends the
+        #    debate early, and Round 1 reveals all peer pins with exact SHA-256s.
+        bp_claude_log = root / "bp3-claude.jsonl"
+        bp_codex_log = root / "bp3-codex.jsonl"
+        bp_agy_log = root / "bp3-agy.jsonl"
+        bp_prog_text, _, bp_save_text = run_case(
+            root,
+            fake_bin,
+            "blind-pins-three",
+            "synthesis_success",
+            synthesize=True,
+            max_rounds=2,
+            extra_args=["--participants", "claude,codex,gemini", "--blind-pins"],
+            extra_env={
+                "FAKE_CLAUDE_CALL_LOG": str(bp_claude_log),
+                "FAKE_CODEX_CALL_LOG": str(bp_codex_log),
+                "FAKE_AGY_CALL_LOG": str(bp_agy_log),
+            },
+        )
+        bp_progress = root / "blind-pins-three.progress.md"
+        bp_claude_calls = [json.loads(l) for l in bp_claude_log.read_text().splitlines() if l]
+        bp_codex_calls = [json.loads(l) for l in bp_codex_log.read_text().splitlines() if l]
+        bp_agy_calls = [json.loads(l) for l in bp_agy_log.read_text().splitlines() if l]
+        # Each participant takes Turn 0 (blind pin) + Round 1 (reveal), plus Claude synthesis.
+        assert len(bp_claude_calls) == 3, bp_claude_calls
+        assert len(bp_codex_calls) == 2, bp_codex_calls
+        assert len(bp_agy_calls) == 2, bp_agy_calls
+        # Zero peer exposure during Phase 0.
+        assert bp_claude_calls[0]["blind_pin"] and not bp_claude_calls[0]["sees_peer_text"]
+        assert bp_codex_calls[0]["blind_pin"] and not bp_codex_calls[0]["sees_peer_text"]
+        assert bp_agy_calls[0]["blind_pin"] and not bp_agy_calls[0]["sees_peer_text"]
+        # Round 1 reveals ALL other participants' pins to every participant.
+        assert not bp_claude_calls[1]["blind_pin"]
+        assert bp_claude_calls[1]["sees_codex_pin"] and bp_claude_calls[1]["sees_gemini_pin"]
+        assert not bp_codex_calls[1]["blind_pin"]
+        assert bp_codex_calls[1]["sees_claude_pin"] and bp_codex_calls[1]["sees_gemini_pin"]
+        assert bp_codex_calls[1]["sees_claude_turn"]
+        assert not bp_agy_calls[1]["blind_pin"]
+        assert bp_agy_calls[1]["sees_claude_pin"] and bp_agy_calls[1]["sees_codex_pin"]
+        assert bp_agy_calls[1]["sees_claude_turn"] and bp_agy_calls[1]["sees_codex_turn"]
+        # Verify private .pins.json hashes and permissions.
+        pins_file = Path(str(bp_progress) + ".pins.json")
+        assert pins_file.exists()
+        assert stat.S_IMODE(pins_file.stat().st_mode) == 0o600
+        pins_data = json.loads(pins_file.read_text(encoding="utf-8"))
+        assert pins_data["revealed"] is True
+        assert [p["participant"] for p in pins_data["blind_pins"]] == ["Claude", "Codex", "Gemini"]
+        import hashlib
+        for entry in pins_data["blind_pins"]:
+            assert entry["sha256"] == hashlib.sha256(entry["text"].encode("utf-8")).hexdigest()
+            assert entry["sha256"] in bp_save_text
+        bp_manifest = json.loads(Path(str(bp_progress) + ".protocol.json").read_text(encoding="utf-8"))
+        assert bp_manifest["blind_pins"] is True
+        assert bp_manifest["danger_pass"] is False
+
+        # 2. --danger-pass with --context file: implies --blind-pins, hashes target
+        #    bytes before and after, rejects reports missing CLEAR/FIX/BLOCKS and
+        #    recovers in the same session.
+        ctx_doc = root / "target_proof.txt"
+        ctx_doc.write_text("SECRET-CONTEXT-DOC: Theorem 1 proof sketch.\n", encoding="utf-8")
+        expected_ctx_sha = hashlib.sha256(ctx_doc.read_bytes()).hexdigest()
+        dp_claude_log = root / "dp-claude.jsonl"
+        dp_prog_text, _, dp_save_text = run_case(
+            root,
+            fake_bin,
+            "danger-pass-recovery",
+            "danger_missing_once",
+            max_rounds=2,
+            extra_args=["--danger-pass", "--context", str(ctx_doc)],
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(dp_claude_log)},
+        )
+        dp_progress = root / "danger-pass-recovery.progress.md"
+        dp_calls = [json.loads(l) for l in dp_claude_log.read_text().splitlines() if l]
+        assert dp_calls[0]["blind_pin"] and dp_calls[0]["danger_pass"] and dp_calls[0]["sees_target_hash"]
+        assert dp_calls[1]["recovery"], "missing CLEAR/FIX/BLOCKS must trigger same-session recovery"
+        assert "invalid blind pin 1/2" in dp_prog_text
+        assert "Danger-pass target hashes re-verified" in dp_prog_text
+        dp_manifest = json.loads(Path(str(dp_progress) + ".protocol.json").read_text(encoding="utf-8"))
+        assert dp_manifest["blind_pins"] is True and dp_manifest["danger_pass"] is True
+        assert dp_manifest["context_hashes"][0]["sha256"] == expected_ctx_sha
+        assert dp_manifest["context_files_unchanged"] is True
+        assert expected_ctx_sha in dp_save_text
+        assert "Start-vs-end SHA-256 equality verified for all context files." in dp_save_text
+
+        # Unit checks on validate_report(danger_pass=True): reject prose mentioning
+        # tags ("between CLEAR and BLOCKS"), bare tag lines, and lowercase; accept
+        # structured '<Part>: CLEAR|FIX|BLOCKS <finding>' and 'FIX: <finding>' lines.
+        runner_ns = runpy.run_path(str(RUNNER))
+        for bad_body in (
+            "Looks clear to me.",
+            "I cannot decide between CLEAR and BLOCKS.",
+            "CLEAR",
+            "Part 1: CLEAR\nUnrelated next line.",
+        ):
+            bad_dp = ("CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+                      "new_results: NEW: checked\ncurrent_obstruction: none\n"
+                      "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+                      + bad_body + "\nVERDICT: AGREE")
+            try:
+                runner_ns["validate_report"](bad_dp, danger_pass=True)
+            except ValueError as err:
+                assert "structured verdict line" in str(err)
+            else:
+                raise AssertionError(f"validate_report(danger_pass=True) accepted invalid body: {bad_body!r}")
+        for good_body in (
+            "Lemma 1: BLOCKS (missing finiteness).",
+            "- **Part 2**: FIX — add measurability hypothesis.",
+            "CLEAR: verified Theorem 1 over finite domains.",
+        ):
+            good_dp = ("CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+                       "new_results: NEW: checked\ncurrent_obstruction: none\n"
+                       "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+                       + good_body + "\nVERDICT: AGREE")
+            runner_ns["validate_report"](good_dp, danger_pass=True)
+
+        # Regression B3: literal SYNTH_CUE inside --context must reach synthesis
+        # verbatim (never rewritten by post-format .replace()).
+        cue_doc = root / "cue_doc.txt"
+        cue_literal = runner_ns["SYNTH_CUE"]
+        cue_doc.write_text("VERBATIM-CUE-START\n" + cue_literal + "\nVERBATIM-CUE-END\n", encoding="utf-8")
+        cue_log = root / "cue-claude.jsonl"
+        run_case(
+            root,
+            fake_bin,
+            "danger-pass-synth-cue-verbatim",
+            "synthesis_success",
+            synthesize=True,
+            extra_args=["--danger-pass", "--context", str(cue_doc)],
+            extra_env={
+                "FAKE_CLAUDE_CALL_LOG": str(cue_log),
+                "FAKE_CLAUDE_LOG_PROMPT": "1",
+            },
+        )
+        cue_calls = [json.loads(l) for l in cue_log.read_text().splitlines() if l]
+        synth_call = cue_calls[-1]
+        assert synth_call["synthesis"] is True
+        assert ("VERBATIM-CUE-START\n" + cue_literal + "\nVERBATIM-CUE-END\n") in synth_call["prompt"]
+        assert synth_call["prompt"].count("DANGER PASS SYNTHESIS REQUIREMENT:") == 1
+        assert cue_calls[0]["sees_fence_notice"] is True
+
+        # Regression B1: --no-synthesize + --cold-reader rejected cleanly at CLI;
+        # failed synthesis skips cold reader rather than leaking peer-attributed turns.
+        ns_proc = subprocess.run(
+            [str(RUNNER), "--no-synthesize", "--cold-reader", "incompat check"],
+            env={**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "")},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert ns_proc.returncode != 0 and "--no-synthesize" in ns_proc.stderr
+        cr_sf_agy_log = root / "cr-sf-agy.jsonl"
+        cr_sf_prog, _, cr_sf_save = run_case(
+            root,
+            fake_bin,
+            "cold-reader-synthesis-failed",
+            "synthesis_fail",
+            synthesize=True,
+            extra_args=["--participants", "claude,codex", "--cold-reader-provider", "gemini"],
+            extra_env={"FAKE_AGY_CALL_LOG": str(cr_sf_agy_log)},
+        )
+        assert not cr_sf_agy_log.exists(), "cold reader must not launch on peer-attributed fallback turns"
+        assert "Gemini cold-reader skipped" in cr_sf_prog
+        assert "## Cold reader audit (Gemini, verdict: SKIPPED" in cr_sf_save
+
+        # Regression B4: two consecutive missed semantic deadlines in cold reader
+        # must latch and NOT launch a recovery call.
+        cr_2m_agy_log = root / "cr-2m-agy.jsonl"
+        cr_2m_prog, _, cr_2m_save = run_case(
+            root,
+            fake_bin,
+            "cold-reader-two-misses",
+            "synthesis_success",
+            synthesize=True,
+            extra_args=[
+                "--participants", "claude,codex",
+                "--cold-reader-provider", "gemini",
+                "--checkpoint-deadline", "1",
+                "--claude-turn-timeout", "5",
+                "--claude-recovery-timeout", "5",
+            ],
+            extra_env={
+                "FAKE_AGY_CALL_LOG": str(cr_2m_agy_log),
+                "FAKE_AGY_MODE": "cold_reader_recover",
+            },
+        )
+        cr_2m_calls = [json.loads(l) for l in cr_2m_agy_log.read_text().splitlines() if l]
+        assert len(cr_2m_calls) == 1, f"expected zero recovery calls after two semantic misses: {cr_2m_calls}"
+        assert "Cold reader semantic checkpoint deadline missed" in cr_2m_prog
+        assert "missed two consecutive semantic checkpoint deadlines" in cr_2m_prog
+        assert "## Cold reader audit (Gemini, verdict: FAILED" in cr_2m_save
+
+        # Regression F3/F4: duplicate basenames disambiguated and context mutation
+        # caught with per-file mismatch + stderr warning even under --no-save.
+        dir_a = root / "sub_a"
+        dir_b = root / "sub_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        dup_a = dir_a / "proof.txt"
+        dup_b = dir_b / "proof.txt"
+        dup_a.write_text("Proof A content\n", encoding="utf-8")
+        dup_b.write_text("Proof B content\n", encoding="utf-8")
+        _, _, dup_save = run_case(
+            root,
+            fake_bin,
+            "danger-pass-dup-basenames",
+            "success",
+            extra_args=["--danger-pass", "--context", str(dup_a), "--context", str(dup_b)],
+        )
+        assert str(dup_a) in dup_save and str(dup_b) in dup_save
+        assert "end-of-run match" in dup_save
+
+        # 3. --cold-reader (explicit 3rd provider Gemini on a claude,codex debate):
+        #    isolated fresh session, separate private journal, receives context +
+        #    candidate answer ONLY (zero debate transcript or blind pins).
+        cr_agy_log = root / "cr-agy.jsonl"
+        _, _, cr_save_text = run_case(
+            root,
+            fake_bin,
+            "cold-reader-third-provider",
+            "synthesis_success",
+            synthesize=True,
+            extra_args=[
+                "--participants", "claude,codex",
+                "--blind-pins",
+                "--cold-reader-provider", "gemini",
+                "--context", str(ctx_doc),
+            ],
+            extra_env={
+                "FAKE_AGY_CALL_LOG": str(cr_agy_log),
+                "FAKE_AGY_MODE": "cold_reader_disagree",
+            },
+        )
+        cr_progress = root / "cold-reader-third-provider.progress.md"
+        cr_calls = [json.loads(l) for l in cr_agy_log.read_text().splitlines() if l]
+        assert len(cr_calls) == 1, cr_calls
+        assert cr_calls[0]["cold_reader"] is True
+        assert cr_calls[0]["sees_candidate"] is True
+        assert cr_calls[0]["sees_context_doc"] is True
+        assert cr_calls[0]["sees_debate_transcript"] is False
+        assert cr_calls[0]["sees_claude_pin"] is False and cr_calls[0]["sees_codex_pin"] is False
+        assert cr_calls[0]["sees_peer_text"] is False
+        assert cr_calls[0]["sees_participant_journal_name"] is False
+        assert cr_calls[0]["sees_neutral_journal_fence"] is True
+        cr_journal = Path(str(cr_progress) + ".cold-reader-stream.jsonl")
+        assert cr_journal.exists() and stat.S_IMODE(cr_journal.stat().st_mode) == 0o600
+        cr_manifest = json.loads(Path(str(cr_progress) + ".protocol.json").read_text(encoding="utf-8"))
+        assert cr_manifest["cold_reader"] == "Gemini"
+        assert "withholds debate transcript" in cr_manifest["cold_reader_isolation"]
+        assert "not an OS filesystem sandbox" in cr_manifest["cold_reader_isolation"]
+        assert "## Cold reader audit (Gemini, verdict: DISAGREE" in cr_save_text
+
+        # 4. --cold-reader auto (defaults to non-synthesizer Codex on claude,codex)
+        #    and cold-reader recovery on Gemini.
+        cr_auto_codex_log = root / "cr-auto-codex.jsonl"
+        _, _, cr_auto_save_text = run_case(
+            root,
+            fake_bin,
+            "cold-reader-auto",
+            "synthesis_success",
+            synthesize=True,
+            extra_args=["--participants", "claude,codex", "--cold-reader"],
+            extra_env={"FAKE_CODEX_CALL_LOG": str(cr_auto_codex_log)},
+        )
+        cr_auto_progress = root / "cold-reader-auto.progress.md"
+        cr_auto_calls = [json.loads(l) for l in cr_auto_codex_log.read_text().splitlines() if l]
+        assert cr_auto_calls[-1]["cold_reader"] is True
+        assert cr_auto_calls[-1]["sees_candidate"] is True
+        assert cr_auto_calls[-1]["sees_debate_transcript"] is False
+        assert json.loads(Path(str(cr_auto_progress) + ".protocol.json").read_text())["cold_reader"] == "Codex"
+        assert "## Cold reader audit (Codex, verdict: AGREE" in cr_auto_save_text
+
+        cr_rec_agy_log = root / "cr-rec-agy.jsonl"
+        cr_rec_prog_text, _, cr_rec_save_text = run_case(
+            root,
+            fake_bin,
+            "cold-reader-recovery",
+            "synthesis_success",
+            synthesize=True,
+            extra_args=[
+                "--participants", "claude,codex",
+                "--cold-reader-provider", "gemini",
+                "--claude-turn-timeout", "2",
+                "--claude-recovery-timeout", "5",
+            ],
+            extra_env={
+                "FAKE_AGY_CALL_LOG": str(cr_rec_agy_log),
+                "FAKE_AGY_MODE": "cold_reader_recover",
+            },
+        )
+        cr_rec_calls = [json.loads(l) for l in cr_rec_agy_log.read_text().splitlines() if l]
+        assert len(cr_rec_calls) == 2 and cr_rec_calls[1]["recovery"] is True, cr_rec_calls
+        assert "Mock Gemini cold-reader recovered." in cr_rec_save_text
+        assert "Gemini cold-reader recovered" in cr_rec_prog_text
+
+        # 5. --cold-reader skipped cleanly when consensus is not reached.
+        cr_skip_agy_log = root / "cr-skip-agy.jsonl"
+        cr_skip_prog_text, _, _ = run_case(
+            root,
+            fake_bin,
+            "cold-reader-skipped",
+            "disagree",
+            synthesize=True,
+            max_rounds=1,
+            extra_args=["--participants", "claude,codex", "--cold-reader-provider", "gemini"],
+            extra_env={"FAKE_AGY_CALL_LOG": str(cr_skip_agy_log)},
+        )
+        assert not cr_skip_agy_log.exists()
+        assert "Cold reader skipped" in cr_skip_prog_text
 
     for helper in ("test_hardening.py", "test_lifecycle.py"):
         subprocess.run([sys.executable, str(Path(__file__).with_name(helper)), "-q"], check=True)
