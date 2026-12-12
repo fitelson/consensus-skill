@@ -442,3 +442,18 @@ Astra 6.3 Ultra:
 - Added offline acceptance and regression tests in `scripts/test_consensus.py`
   and synced `.gitignore`, `README.md`, `PROJECT.md`, `AGENTS.md`, and
   `CLAUDE.md`.
+
+December 12, 2026 report delivery follow-up:
+
+- Danger Pass accepts punctuated findings with inline Markdown and requires
+  substantive text on the tag's line. The independent final verdict still
+  has to match exactly. Retries include the specific runner validation error.
+- An incomplete response followed by an oversized recovery with a verdict
+  can be compressed once using only the remaining recovery time. The known
+  vote must survive. Invalid, overlong or interrupted results never count.
+- Offline checks passed: skill metadata, Python compilation, the complete
+  fake-CLI acceptance suite including 150 hardening and 30 lifecycle tests,
+  and whitespace validation. The simulated two-failure sequence exercised
+  pins, research, synthesis and cold reads. A large-input check confirms the
+  fake Gemini CLI receives both trailing peer messages. It does not establish
+  how much of the prompt a remote service exposes to its model.

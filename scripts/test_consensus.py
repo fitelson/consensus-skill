@@ -110,6 +110,8 @@ if call_log:
             "subagent_rule": "- Sub-agents:" in prompt,
             "forbids_subagents": "delegate your role to a sub-agent" in prompt,
             "recovery_prompt": "EXTERNAL RECOVERY TRANCHE" in prompt,
+            "format_help": "Validation failed: Danger pass report must include" in prompt
+                           and "Start the answer body immediately after END CHECKPOINT" in prompt,
             "creates_files": "write longer material to a project file" in prompt
                              or "longer supporting material in a project file" in prompt,
             "checkpoint_template": "END CHECKPOINT" in prompt,
@@ -384,6 +386,9 @@ if call_log:
             "blind_pin": is_blind_pin,
             "danger_pass": is_danger_pass,
             "recovery": is_recovery,
+            "compression": "COMPRESSION ONLY" in prompt,
+            "delivery_reason": "Validation failed: Report exceeds conservative" in prompt,
+            "missing_controls": "Validation failed: Missing or malformed final verdict" in prompt,
             "sees_claude_pin": "--- Claude BLIND PIN" in prompt,
             "sees_codex_pin": "--- Codex BLIND PIN" in prompt,
             "sees_claude_turn": "--- Claude said ---" in prompt,
@@ -476,6 +481,15 @@ report = (
     f"next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
     f"{body}\nVERDICT: {verdict}"
 )
+
+if mode == "bad_then_large":
+    if not is_recovery:
+        report = report.split("END CHECKPOINT")[0] + "END CHECKPOINT\nInterim activity only."
+    elif "COMPRESSION ONLY" not in prompt:
+        report = report.replace(body, "OVERSIZE-PAYLOAD " + "λ" * 1000)
+        padding = "x" * (40872 - len(report.encode()))
+        report = report.replace("OVERSIZE-PAYLOAD", padding + "OVERSIZE-PAYLOAD")
+        assert len(report.encode()) == 40872
 
 if mode == "subagent_stream" and not is_recovery:
     leak = (
@@ -1278,6 +1292,34 @@ def main():
         )
         assert "byte delivery limit" in gcomp_progress and "CONSENSUS REACHED" in gcomp_transcript
 
+        # A malformed response can consume the ordinary recovery before
+        # the first oversized report. All phases share the same logic.
+        delivery_log = root / "delivery-guard.jsonl"
+        delivery, _, delivered = run_case(
+            root, fake_bin, "guard-on-recovery", "success", synthesize=True,
+            extra_args=["--participants", "claude,gemini", "--danger-pass",
+                        "--synthesizer", "gemini", "--cold-reader-provider", "gemini",
+                        "--claude-recovery-timeout", "5", "--subagents", "2"],
+            extra_env={"FAKE_AGY_MODE": "bad_then_large",
+                       "FAKE_AGY_CALL_LOG": str(delivery_log)},
+        )
+        deliveries = [json.loads(line) for line in delivery_log.read_text().splitlines()]
+        assert len(deliveries) == 12, deliveries  # pin, debate, synthesis, cold read
+        for index in range(0, 12, 3):
+            live, retry, compact = deliveries[index:index + 3]
+            assert not live["recovery"] and retry["missing_controls"]
+            assert retry["recovery"] and not retry["compression"]
+            assert compact["recovery"] and compact["compression"] and compact["delivery_reason"]
+            assert not compact["subagent_rule"] and not compact["creates_files"]
+            assert not compact["sees_peer_text"] and not compact["sees_candidate"]
+            for item in (retry, compact):
+                argv = item["argv"]
+                assert argv[argv.index("--conversation") + 1] == "00000000-0000-4000-8000-000000000002"
+        assert delivery.count("compression requested") == 4
+        assert delivery.count("40872 bytes") == 4
+        assert "CONSENSUS REACHED" in delivered and "OVERSIZE-PAYLOAD" not in delivered
+        assert "Gemini synthesis recovered" in delivery and "Gemini cold-reader recovered" in delivery
+
         gsub_progress, _, gsub_transcript = run_case(
             root, fake_bin, "gemini-subagent", "success",
             extra_args=["--participants", "claude,gemini", "--subagents", "2"],
@@ -1309,6 +1351,19 @@ def main():
         assert len(g_records) == 3 and g_records[0]["prompt_length"] > 1_200_000
         assert all(r["prompt_length"] < 20_000 for r in g_records[1:])
         assert all("--conversation" in r["argv"] for r in g_records[1:])
+
+        # Verify both trailing peer messages reach the CLI after a large
+        # document, not just that the resulting request is long.
+        long_log = root / "long-peer-input.jsonl"
+        run_case(
+            root, fake_bin, "gemini-large-peer-input", "success",
+            extra_args=["--participants", "claude,codex,gemini",
+                        "--context", str(large_context)],
+            extra_env={"FAKE_AGY_CALL_LOG": str(long_log)},
+        )
+        sent = json.loads(long_log.read_text())
+        assert sent["prompt_length"] > 1_200_000
+        assert sent["sees_claude_turn"] and sent["sees_codex_turn"]
 
         # --list-providers detects authenticated subscriptions offline.
         listed = json.loads(subprocess.run(
@@ -1571,6 +1626,7 @@ def main():
         dp_calls = [json.loads(l) for l in dp_claude_log.read_text().splitlines() if l]
         assert dp_calls[0]["blind_pin"] and dp_calls[0]["danger_pass"] and dp_calls[0]["sees_target_hash"]
         assert dp_calls[1]["recovery"], "missing CLEAR/FIX/BLOCKS must trigger same-session recovery"
+        assert dp_calls[1]["format_help"], "retry should explain the specific rejection"
         assert "invalid blind pin 1/2" in dp_prog_text
         assert "Danger-pass target hashes re-verified" in dp_prog_text
         dp_manifest = json.loads(Path(str(dp_progress) + ".protocol.json").read_text(encoding="utf-8"))

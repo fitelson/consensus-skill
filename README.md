@@ -260,6 +260,14 @@ token count. The guard never blindly truncates decisive arguments, proof steps,
 counterexamples, qualifications, or verdicts; unsuccessful compression leaves
 the report undelivered rather than falsely treating it as a valid answer.
 
+If a report is malformed, the recovery prompt identifies the validation
+failure. When the first oversized reply occurs during that recovery, a
+single compression request can use the remaining time in the same session.
+The runner checks that an exact verdict survives compression. Danger Pass
+accepts findings like `**Lemma 1: FIX, add the missing case.**` as well as
+plain `FIX: ...` lines. Each tag needs a finding on the same line.
+The final consensus verdict still has to match exactly.
+
 ## Artifacts and privacy
 
 For `--save debate.md --progress debate.progress.md`, the runner maintains:

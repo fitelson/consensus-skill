@@ -322,6 +322,11 @@ changing Protocol 3 durability, checkpointing, or recovery semantics:
   and restore), and enforces an adversarial falsification mandate whose validator
   requires at least one structured verdict line (`<Part>: CLEAR|FIX|BLOCKS <finding>`
   or `CLEAR|FIX|BLOCKS: <finding>`) in every completed report body.
+  A body line such as `**Lemma 2: FIX, supply the base case.**` or
+  `- **Lemma 3: CLEAR.** Checked all three cases.` is accepted. A bare
+  heading, formatting alone or a rationale on a later line does not count.
+  This flexibility applies only to body findings. The last line still needs
+  the exact unformatted consensus verdict.
 - **`--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`**: after
   consensus and a successful synthesis (incompatible with `--no-synthesize`, and
   skipped with an explicit `SKIPPED` audit entry if synthesis fails and falls
@@ -350,6 +355,23 @@ requests bounded same-session compression, without new research, instead of
 blindly slicing the report. Do not promote an oversized or incompletely
 compressed report to a valid deliverable. Preserve its private diagnostic
 record and the last substantive agreed answer when fallback is appropriate.
+
+For a formatting failure, recovery includes the runner's validation reason.
+Provider diagnostics and discarded report bodies are not copied into prompts.
+If a report-only recovery produces the first oversized reply with an exact
+verdict, one compression request may use the remaining recovery time. This
+also applies to blind pins, synthesis and cold reading. It resumes the same
+session with the same monitor and journal, without tools, new research,
+delegation, or a deadline reset. A compression request that itself overflows
+does not get another attempt. A change to a known final verdict fails
+validation. Only the validated report is counted and delivered. The runner
+does not infer a vote from an interim checkpoint.
+
+The delivery guard applies to output. A CLI receiving the full request on
+stdin does not guarantee its service delivered all input to the model.
+If a participant reports missing context, check what was available before
+relying on its conclusions. For large reviews, put only the primary documents
+in `--context` and use accessible paths for ancillary references.
 
 ## Process lifecycle
 

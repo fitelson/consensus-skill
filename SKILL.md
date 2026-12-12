@@ -113,6 +113,14 @@ material in a project file and return its path.
 The separate conservative 40,000-UTF-8-byte delivery guard requests bounded
 same-session compression; it is not a token counter and must not blindly
 truncate the answer. Failed compression does not make an overlong report valid.
+If the first overlong answer arrives during recovery, the runner can request
+one compression in the time left in that same recovery window. It checks that
+compression preserves an existing exact final verdict.
+
+For Danger Pass, prefer a plain body line such as
+`FIX: Lemma 2 needs the finiteness hypothesis.` Include the finding on the
+same line as the tag. Keep the final `VERDICT: AGREE` or `VERDICT: DISAGREE`
+line separate and unformatted.
 
 ## Workflow
 

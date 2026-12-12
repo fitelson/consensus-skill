@@ -677,7 +677,117 @@ class CheckpointTests(RunnerCase):
         self.assertIsNone(self.helper("checkpoint_of")(block))
 
 
+class ReportRecoveryTests(RunnerCase):
+    def setUp(self):
+        super().setUp()
+        self.recover = self.helper("recover_report")
+        self.monitor = self.helper("CheckpointMonitor")(interval=100)
+        self.notice = mock.Mock()
+        self.large = report(body="λ" * 21000, verdict="DISAGREE")
+
+    def test_oversized_recovery_uses_only_remaining_time_and_keeps_verdict(self):
+        valid = report(body="FIX: Supply the omitted case.", verdict="DISAGREE")
+        invoke = mock.Mock(side_effect=[("", self.large), ("", valid)])
+        with mock.patch.object(self.runner.time, "monotonic", side_effect=[0, 0, 3, 4]):
+            result = self.recover(invoke, "Recovery.", 10, self.monitor,
+                                  RuntimeError("private stderr"), self.notice)
+        self.assertEqual(result, ("", valid))
+        self.assertEqual([args[1] for args, _ in invoke.call_args_list], [10, 6])
+        self.notice.assert_called_once()
+        first, second = (args[0] for args, _ in invoke.call_args_list)
+        self.assertNotIn("private stderr", first + second)
+        self.assertNotIn("COMPRESSION ONLY", first)
+        self.assertIn("COMPRESSION ONLY", second)
+        self.assertIn(str(len(self.large.encode())), second)
+        self.assertNotIn("λλ", second)
+
+    def test_no_recompression_and_no_changed_verdict(self):
+        for second in (self.large, report(verdict="AGREE"), "missing verdict"):
+            with self.subTest(ending=second[-18:]), self.assertRaises(ValueError):
+                invoke = mock.Mock(side_effect=[("", self.large), ("", second)])
+                self.recover(invoke, "Recovery.", 5, self.monitor, None, self.notice)
+            self.assertEqual(invoke.call_count, 2)
+        invoke = mock.Mock(return_value=("", self.large))
+        with self.assertRaises(self.runner.ReportTooLong):
+            self.recover(invoke, "Recovery.", 5, self.monitor,
+                         self.runner.ReportTooLong(50000, "DISAGREE"), self.notice)
+        invoke.assert_called_once()
+
+    def test_first_oversize_also_requires_an_unchanged_vote(self):
+        with self.assertRaises(self.runner.ReportTooLong) as error:
+            self.runner.validate_report(self.large)
+        invoke = mock.Mock(return_value=("", report(verdict="AGREE")))
+        with self.assertRaisesRegex(ValueError, "preserve"):
+            self.recover(invoke, "Recovery.", 5, self.monitor, error.exception, self.notice)
+        invoke.assert_called_once()
+        self.assertIn("Keep the exact final line VERDICT: DISAGREE", invoke.call_args.args[0])
+        self.notice.assert_not_called()
+
+    def test_oversize_without_a_vote_cannot_start_a_third_call(self):
+        invoke = mock.Mock(return_value=("", self.large.split("VERDICT:")[0]))
+        with self.assertRaises(self.runner.ReportTooLong):
+            self.recover(invoke, "Recovery.", 5, self.monitor, None, self.notice)
+        invoke.assert_called_once()
+        self.notice.assert_not_called()
+
+    def test_oversized_recovery_does_not_extend_deadline(self):
+        invoke = mock.Mock(return_value=("", self.large))
+        with mock.patch.object(self.runner.time, "monotonic", side_effect=[0, 0, 6]):
+            with self.assertRaises(self.runner.ReportTooLong):
+                self.recover(invoke, "Recovery.", 5, self.monitor, None, self.notice)
+        self.notice.assert_not_called()
+        invoke.assert_called_once()
+
+    def test_no_compression_at_semantic_or_cancellation_stop(self):
+        for event in ("cancel", "miss"):
+            def invoke_once(*args):
+                if event == "miss":
+                    self.monitor.failed = True
+                else:
+                    self.runner._SHUTDOWN["requested"] = True
+                return "", self.large
+            invoke = mock.Mock(side_effect=invoke_once)
+            expected = self.runner.ShutdownRequested if event == "cancel" else self.runner.ReportTooLong
+            with self.subTest(event=event), mock.patch.dict(self.runner._SHUTDOWN):
+                with self.assertRaises(expected):
+                    self.recover(invoke, "Recovery.", 5, self.monitor, None, self.notice)
+            self.notice.assert_not_called()
+            invoke.assert_called_once()
+
+
 class ReportValidationTests(RunnerCase):
+    def test_danger_verdict_with_markdown_and_same_line_reason(self):
+        validate = self.helper("validate_report")
+        for line in (
+            "- **Episode Theorem 1 + Appendix A: CLEAR.** Checked all three cases.",
+            "**Theorem 3 sketch (p. 12): FIX, local error; theorem stands.**",
+            "**Appendix A**: **FIX**, add the missing test.",
+            "Lemma 4: BLOCKS. The extension fails.",
+            "CLEAR: the constant case is covered.",
+        ):
+            for synthesis in (False, True):
+                with self.subTest(line=line, synthesis=synthesis):
+                    validate(report(body=line), synthesis=synthesis, danger_pass=True)
+
+    def test_danger_requires_a_recognizable_tag_with_same_line_content(self):
+        validate = self.helper("validate_report")
+        for line in (
+            "### Episode Theorem 1: CLEAR\nReason on next line.",
+            "Part: FIX.**", "FIX: **", "Part: BLOCKS: ...",
+            "Lemma: `CLEAR` ``",
+            "Part: **CLEAR.**\nA reason follows.", "Part: CLEARLY correct.",
+            "I cannot decide between CLEAR and BLOCKS.", "Part: fix a typo.",
+        ):
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "structured verdict"):
+                validate(report(body=line), danger_pass=True)
+
+    def test_danger_does_not_relax_final_verdict(self):
+        validate = self.helper("validate_report")
+        for final in ("AGREE.", "AGREE ", "**AGREE**", "agree"):
+            with self.subTest(final=final), self.assertRaises(ValueError):
+                validate(report(body="Part: CLEAR. Tested the example.", verdict=final),
+                         danger_pass=True)
+
     def test_indented_body_example_cannot_override_actual_checkpoint(self):
         example = "\n".join("  " + line for line in checkpoint("NONE").splitlines())
         text = report(body="Quoted example:\n" + example, new_results="NEW: proved the result")
