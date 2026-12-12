@@ -36,10 +36,13 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    `gemini-4-neon-xhigh` (`agy`) using fixed pins, with no dynamic
    documentation fetch by default. Honor per-run `CONSENSUS_*` and
    `--participants` / interactive overrides, freeze the selection for the
-   exchange, and record its provenance. Never silently downgrade or change
-   machine/app defaults. Subscription probing (`--list-providers` / interactive
-   TTY selection) runs only when explicitly invoked or interactive, never
-   during `--resolve-models` or non-interactive runs.
+   exchange, and record its provenance (a model-only Gemini override without
+   explicit effort records `effort: "model-derived"`). Never silently downgrade
+   or change machine/app defaults. Subscription probing (`--list-providers` /
+   interactive TTY selection; `--pick` rejects `--no-prompt` and
+   `--participants`) runs only when explicitly invoked or interactive, never
+   during `--resolve-models` or non-interactive runs. Real runs verify required
+   active and cold-reader CLIs via `shutil.which` before reserving artifacts.
 2. Give all active participants (2 or 3) stable research sessions. Resume those
    sessions for normal bounded tranches as well as recovery; synthesis has its
    own stable session (Claude if participating, else the first participant,
@@ -48,7 +51,12 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    journals (`.claude-stream.jsonl`, `.codex-stream.jsonl`,
    `.gemini-stream.jsonl`). Journal timestamped stdout/stderr read chunks, not
    individual CLI events. Deliver generated prompts and context through stdin,
-   not CLI arguments.
+   not CLI arguments, placing fences, question, task, candidate answer, and
+   verdict cues ahead of untrusted-fenced bulk context. Guard Gemini (`agy`)
+   against its observed 192,000-UTF-8-byte transport truncation ceiling by
+   rejecting fully assembled prompts over `--gemini-prompt-max-bytes` (default
+   180,000, env `CONSENSUS_GEMINI_PROMPT_MAX_BYTES`) before artifact
+   reservation or spawn, never truncating or retrying an undelivered prompt.
 4. Require six-field semantic checkpoints at least every 1800 seconds of ACTIVE
    participant work. Track ACTIVE time across tranches, including report-only
    recovery; exclude only peer waits/idle time. Recovery has the same six-field
@@ -62,20 +70,32 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    seconds by default, without resetting on activity. `--claude-turn-timeout`
    remains the compatibility option for the common cap; `--codex-timeout` and
    `--gemini-timeout` default to the common cap, must be positive, and cannot
-   exceed it. Once a provider has exited, a deadline that passes while its
-   output is still being read does not discard that output.
+   exceed it. An independent deadline watchdog thread synchronized with group
+   termination enforces the cap across blocking journal `fsync`: confirmed
+   on-time exits keep exit-drain grace so already-written output is not
+   discarded, while unconfirmed or post-deadline exits never get exit grace and
+   post-deadline chunks are rejected (still journaled raw). Already-queued
+   timely events are serviced in a bounded batch using receive timestamps
+   before advancing the semantic monitor to the current clock.
 7. Use bounded same-session report recovery, at most 600 seconds by default,
    without new research or tool use. Claude research and initial synthesis
    receive 42,000 thinking tokens per turn by default; Claude recovery disables
    thinking. Transport failure is not a semantic `DISAGREE` verdict. Recovery
    prompts resend no documents or transcript and grant no sub-agents or new
-   files. An immediate turn-1 Claude non-zero exit with zero stream events
-   fails fast without wasting a `--resume` recovery call.
-8. Validate one coherent completed report: its final complete six-field
-   `CHECKPOINT`, a nonempty answer, and a final-line `VERDICT: AGREE` or
-   `VERDICT: DISAGREE`, literally with no case or surrounding-space
-   normalization. Do not mix an earlier checkpoint with a later verdict or
-   accept explicit terminal failure as successful completion.
+   files. Claude research, blind-pin, synthesis, and cold-reader sessions are
+   marked started only after successful `subprocess.Popen` spawn (and turn-1
+   non-zero exits only when stream events arrived), so pre-spawn errors or
+   immediate turn-1 rejections never launch a bogus `--resume` call.
+8. Validate one coherent completed report using LF-only line boundaries: its
+   final complete six-field `CHECKPOINT` (strict unindented fields; Markdown
+   fenced code examples ignored), a nonempty substantive answer (empty fences
+   rejected), and a final-line `VERDICT: AGREE` or `VERDICT: DISAGREE`,
+   literally with no case or surrounding-space normalization. Do not mix an
+   earlier checkpoint with a later verdict or accept explicit terminal failure
+   as successful completion. Flush UTF-8 and trailing JSON without LF at stdout
+   EOF, freeze Claude/Gemini terminal fallback at the first successful `result`
+   frame, and observe Claude terminal-result checkpoints while suppressing
+   duplicate checkpoint logging.
 9. Require completed-report `new_results` to be `NONE`, `NONE: reason`, or
    `NEW: concrete facts`. N adjacent completed `DISAGREE`/`NONE` reports across
    the N active participants stall the exchange; substantive progress resets
@@ -85,26 +105,35 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
     three-model debate). Agreement that the question remains unresolved is
     agreement, not a proof.
 11. Require synthesis to return an internal checkpoint and `VERDICT: AGREE`.
-    Validate these before stripping control material for display. Recover or
-    fall back to all N final agreeing reports on invalid or dissenting synthesis.
+    Validate these before stripping control material for display; classify
+    oversized synthesis dissent before compression so synthesis never compresses
+    toward `DISAGREE`. Recover or fall back to all N final agreeing reports on
+    invalid or dissenting synthesis.
 12. Request compressed reports of at most 40,000 output tokens in every phase.
     A separate conservative 40,000-UTF-8-byte delivery guard requests
     same-session compression instead of blind truncation. Do not equate bytes
     with tokens; retain decisive evidence and longer authorized supporting files.
-13. Validate and reserve the complete disjoint artifact namespace before writes
-    or provider calls, including canonical-path and same-inode aliases. Refuse
-    existing outputs unless `--overwrite` explicitly authorizes reuse; this
-    never authorizes collisions or symlink redirection.
+13. Canonicalize every explicit and derived artifact path once (`realpath` on
+    raw parent before `..` normalization, validated final component, no
+    following leaf symlinks) so reserved, opened, written, fsynced, and fenced
+    paths match identically. Validate and reserve the complete disjoint
+    artifact namespace before writes or provider calls, including
+    canonical-path and same-inode aliases. Refuse existing outputs unless
+    `--overwrite` explicitly authorizes reuse; this never authorizes collisions
+    or symlink redirection. Hold exclusive advisory locks on all outputs for
+    the run, acquiring each replacement lock before publishing the new file.
     Exclusively reserve new files and compare native identities, including fresh
     case aliases, before replacing old content. Preflight preserved owner-write
     permissions; retain failed new reservations without deleting prior files.
-14. Use unique exclusive temporary files, private artifact creation, and
+14. Use unique exclusive temporary files (cleaned up on write/replace failure),
+    private artifact creation (explicit `0600` via `fchmod`), and
     permission-preserving replacements. All new main artifacts, including the
     transcript, use mode `0600`. Fsync written content and destination
     directories; keep owned journal descriptors open.
 15. Bound all process waits, including after output EOF. Cleanup must survive
     repeated cancellation, reap the owned active process group, and persist
-    retained termination-tail chunks with a five-second drain budget. Bound
+    retained termination-tail chunks with a five-second drain budget, draining
+    the tail and closing the journal even if group termination raises. Bound
     retained report/control capture to 2 MB, individual JSON events to 8 MB,
     raw streams to 64 MB by default, and the queue to 64 chunks of at most
     64 KiB each. Media/tool/partial events remain in the private disk journal,
@@ -127,27 +156,40 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
     feature, a concurrency cap of N, and depth 1. Claude messages tagged with
     `parent_tool_use_id` are never checkpoints or reports. Gemini (`agy`) has
     no native CLI sub-agent deny flag, so its sub-agent rules are
-    prompt-enforced and `step_update` frames carrying `subagent_info` are never
-    checkpoints or reports.
+    prompt-enforced, `step_update` frames carrying `subagent_info` (including
+    `{}`) are filtered before session capture and never count as checkpoints or
+    reports, and empty follow-up `agent_response` steps do not clear prior
+    per-step text.
 18. Preserve opt-in epistemic-independence modes (`--blind-pins`,
     `--danger-pass`, `--cold-reader`, `--cold-reader-provider`) without
     weakening Protocol 3 durability or recovery:
     - `--blind-pins` runs Phase-0 independent Turn-0 pins with zero peer output,
-      hashes each pin (`sha256` + `body_sha256`) atomically into private `0600`
-      `<progress>.pins.json` before reveal, never terminates early in Phase 0,
-      and reveals peer pins on Round 1;
-    - `--danger-pass` implies `--blind-pins`, hashes raw bytes of every
-      `--context` file before and after (warning on `stderr` on mismatch even
-      under `--no-save`), and requires at least one structured `CLEAR`, `FIX`,
-      or `BLOCKS` verdict line per completed report;
+      fences all canonical runner artifact paths (including
+      `.cold-reader-stream.jsonl`) and native provider stores (`~/.claude/`,
+      `~/.codex/`, `~/.gemini/`) by prompt, hashes each pin (`sha256` +
+      `body_sha256`) atomically into private `0600` `<progress>.pins.json`
+      before reveal, never terminates early in Phase 0, and reveals peer pins
+      on Round 1;
+    - `--danger-pass` implies `--blind-pins`, reads and rechecks `--context`
+      files via nonblocking regular-file descriptor checks (omitting SHA-256
+      citation prompts when no `--context` is supplied), durably records
+      `context_hash_status` (`matched`, `mismatched`, or `unchecked` on abort
+      or interruption) while warning on `stderr` on mismatch even under
+      `--no-save`, and requires at least one unfenced syntactic `CLEAR`, `FIX`,
+      or `BLOCKS` verdict line per completed report (rejecting prose false
+      positives while preserving colons, Markdown, blockquotes, and tables);
     - `--cold-reader` / `--cold-reader-provider` runs a fresh isolated session
       after successful synthesis (incompatible with `--no-synthesize`, skipped
       on no-consensus or synthesis fallback) with `subagents=0`, dedicated
       private `0600` `<progress>.cold-reader-stream.jsonl`, withheld transcript/
-      pins/peer identities, provider-neutral artifact prompt fencing, two-miss
-      semantic latch enforcement, and agreed-synthesis preservation on failure
-      or interruption. Reserve `.pins.json` and `.cold-reader-stream.jsonl` in
-      the disjoint artifact namespace when active.
+      pins/peer identities, provider-neutral artifact and native-store prompt
+      fencing, two-miss semantic latch enforcement, and `Exception`-wide error
+      handling (including post-preflight `OSError` spawn/journal failures) that
+      preserves interruptions, retains agreed synthesis, marks `FAILED`, and
+      finishes Danger Pass hash checks and terminal sealing where I/O permits.
+      Reserve `.pins.json` and `.cold-reader-stream.jsonl` in the disjoint
+      artifact namespace when active; warn when artifacts sit inside an audited
+      git repo or `--context` directory.
 
 Native delegation controls and artifact fences do not isolate ordinary
 shell/MCP access or act as an OS filesystem sandbox. Recursive model calls,
@@ -181,8 +223,9 @@ python3 scripts/test_lifecycle.py
 git diff --check
 ```
 
-The acceptance suite must remain offline: it uses temporary fake Claude and
-Codex executables and must not consume model credits or require network access.
+The acceptance suite must remain offline: it uses temporary fake Claude,
+Codex, and Antigravity (`agy`) executables and must not consume model credits
+or require network access.
 Record actual results. Hardening and lifecycle coverage are each integrated only
 when the main suite calls that helper; otherwise run it separately. A helper
 file's presence alone is not proof that it ran. Passing the old suite does not
@@ -207,10 +250,11 @@ and the remaining parser/interruption assertions. Syntax, skill metadata,
 documentation links, and whitespace checks passed. These are offline results,
 not a live-provider availability or session-storage certification.
 
-The newest maintainer instruction sets fixed `claude-opus-5-5`/`xhigh` and
-`gpt-6.1-sol`/`xhigh` defaults, superseding dynamic model discovery and high
-effort. Per-run overrides remain. Installed entrypoints use this checkout;
-machine/app model settings were not changed.
+The October 7, 2026 maintainer instruction set fixed `claude-opus-5-5`/`xhigh`
+and `gpt-6.1-sol`/`xhigh` defaults (later updated on November 25 and December
+10, 2026 to `gpt-6.2-sol`/`xhigh` and three-model Gemini support), superseding
+dynamic model discovery and high effort. Per-run overrides remain. Installed
+entrypoints use this checkout; machine/app model settings were not changed.
 
 October 7, 2026 image-stream follow-up: page-image and tool payloads are now
 journaled to disk without consuming the cumulative report-capture quota.
@@ -457,3 +501,26 @@ December 12, 2026 report delivery follow-up:
   pins, research, synthesis and cold reads. A large-input check confirms the
   fake Gemini CLI receives both trailing peer messages. It does not establish
   how much of the prompt a remote service exposes to its model.
+
+December 12, 2026 self-audit repairs against `eeb5aaa`
+
+- **B1** checks for required CLIs before reserving outputs. A failed cold
+  read preserves the synthesis and still allows hash checks and final
+  publication. Claude recovery requires evidence that a session started.
+- **B2** checks each assembled Gemini prompt before delivery. The default
+  limit is 180,000 UTF-8 bytes. A large review showed truncation at 192,000
+  bytes. The task and verdict instructions now precede reference text.
+- **B3** uses the same resolved parent for reservations, writes and fences.
+  Advisory locks protect active outputs across replacements. Failed atomic
+  writes clean up their temporary files.
+- **F1–F3** cover final JSON frames, stable terminal results, interleaved
+  Gemini steps, timely checkpoints, deadline enforcement during slow journal
+  writes, cleanup and report validation. Fenced examples cannot supply a
+  vote. Recovery never requests compression toward a dissenting synthesis.
+- **F4–F6** add regular-file checks on both context reads, explicit digest
+  status, provider-store and artifact restrictions in prompts, selection
+  fixes, phase timing and offline regressions for cancellation and recovery.
+  The operations reference describes the remaining isolation limits.
+- Offline verification covers the skill metadata, compilation, fake-CLI
+  acceptance tests, 178 hardening tests, 40 lifecycle tests and whitespace.
+  It does not certify live CLI behavior or remote context delivery.

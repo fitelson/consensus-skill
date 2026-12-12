@@ -21,27 +21,44 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
 - `debate.progress.md.cold-reader-stream.jsonl` (when `--cold-reader` is set):
   dedicated private `0600` stream journal for the isolated cold-reader session.
 
-Reserve the entire artifact namespace before mutation or provider calls. Paths
-must be disjoint after canonicalization and same-inode checks; transcript,
-progress, all participant and cold-reader journals, pins record, and manifest
-must never alias. Default names are unique
-per run. Refuse existing outputs unless `--overwrite` explicitly authorizes
-reuse. That flag does not permit collisions, symlink redirection, or unrelated
-file replacement.
+Reserve the entire artifact namespace before mutation or provider calls. Every
+artifact path uses the same canonical parent for reservation, writes,
+directory syncs, and prompt fences. Resolving the raw parent with
+`os.path.realpath` preserves the operating system's interpretation of `..`
+after a symlink. Empty names, trailing slashes, `.`, `..` and leaf symlinks
+are rejected. Paths must be disjoint after
+canonicalization and same-inode checks; transcript, progress, all participant
+and cold-reader journals, pins record, and manifest must never alias. Default
+names are unique per run. Refuse existing outputs unless `--overwrite`
+explicitly authorizes reuse. That flag does not permit collisions, symlink
+redirection, or unrelated file replacement.
 
-Reservation creates every new output exclusively and compares actual device/
-inode identities before replacing any authorized existing artifact. This catches
-case-variant names that alias only after creation on case-insensitive APFS.
-Read-only existing modes that cannot preserve owner-write permission are rejected
-before clearing any previous content. Failed reservations can leave new empty
-private files; they are retained, not automatically deleted.
+Reservation creates every new output exclusively (with explicit `0600` mode via
+`fchmod`) and compares actual device/inode identities before replacing any
+authorized existing artifact. This catches case-variant names that alias only
+after creation on case-insensitive APFS. Read-only existing modes that cannot
+preserve owner-write permission are rejected before clearing any previous
+content. Failed reservations can leave new empty private files; they are
+retained, not automatically deleted.
 
 Authorized existing outputs are cleared through their held verified descriptors,
 and changed pathname identities are rejected. Multiply-linked existing outputs
-are refused so descriptor clearing cannot erase an unlisted hardlink. Ordinary
-later publication is still pathname-based: cooperating users/tools must not
-rename or replace active artifacts. These checks do not isolate uncoordinated
-same-user filesystem mutation.
+are refused so descriptor clearing cannot erase an unlisted hardlink. Each
+run takes nonblocking exclusive advisory locks on all outputs before clearing
+any of them. For atomic updates, the new file is locked before publication
+and the previous lock is then released. This prevents even a second
+`--overwrite` run from clearing an active output on a filesystem that
+supports `flock`. Other tools can ignore advisory locks. Do not move or
+replace files while a run is using them.
+
+Before reserving artifacts for a debate, the runner checks that all participant
+and cold-reader CLIs are available on `PATH`. A missing binary gives exit 2
+and leaves no empty files. The two metadata commands are mutually exclusive.
+Only `--list-providers` probes subscriptions.
+
+If the final transcript or terminal progress entry cannot be written, the
+runner attempts the other write, reports the error on stderr and exits 1.
+Interruption still takes precedence with exit 130.
 
 The runner owns the open journal descriptors and fsyncs timestamped read chunks
 from every active participant's stdout/stderr. Each JSONL record contains `timestamp`,
@@ -57,24 +74,34 @@ see the [official non-interactive CLI documentation](https://learn.chatgpt.com/d
 Gemini transport uses Antigravity CLI (`agy --input-format stream-json --output-format stream-json --disable-slash-commands`)
 with prompts delivered on stdin as single-line NDJSON `user` events and targeted
 session resumption via `--conversation <conversation_id>`. Incremental `text_delta`
-fragments on `agent_response` steps are assembled per `step_index` for live
-checkpoint observation, `subagent_info` steps are ignored as parent reports, and
-only terminal `result` events with `status == "SUCCESS"` are accepted.
+fragments on `agent_response` steps are assembled per `step_index` (ignoring
+empty follow-up steps so they cannot erase prior text), `subagent_info` steps
+(including empty `{}` objects; `null` or absent is allowed) are filtered BEFORE
+session-ID capture so child frames cannot capture a session or act as parent
+reports, and only terminal `result` events with `status == "SUCCESS"` are
+accepted. For both Claude and Gemini, terminal fallback text is frozen at the
+first successful terminal `result` frame so trailing post-terminal frames cannot
+override it, stdout EOF flushes any partial UTF-8 sequence and trailing JSON
+record lacking a final newline, and duplicate checkpoints across an assistant/
+step frame and its matching terminal `result` are logged once.
 
 All new main artifacts use private mode `0600`, including the transcript,
-progress log, both journals, and manifest. Atomic writes use unique exclusively
-created temporary files, not a shared `destination.tmp`. Replacement preserves
-or narrows private modes and fsyncs content and destination directories before
-reporting completion.
+progress log, all active participant and cold-reader journals, blind-pins
+record, and manifest. Atomic writes use unique exclusively created temporary
+files (cleaned up on write/replace failure), not a shared `destination.tmp`.
+Replacement preserves or narrows private modes and fsyncs content and
+destination directories before reporting completion.
 
 The transcript is updated after every completed participant report. The event
 log records session IDs, valid semantic checkpoint contents, activity/silence
-events, recoveries, completed reports, synthesis, and terminal status. The
-semantic-miss counter is separate monitor state: durable per-miss entries
-require a registered callback and are not implied by checkpoint journaling.
-Both research monitors and synthesis register these callbacks, including
-same-session recovery. The fatal two-miss state is latched, so a late checkpoint
-preserved during termination cannot restart the stopped work.
+events, recoveries, completed reports, synthesis, cold-reader status, and
+terminal status (including per-phase timing breakdowns). The semantic-miss
+counter is separate monitor state: durable per-miss entries require a registered
+callback and are not implied by checkpoint journaling. All active participant
+research monitors, the synthesis monitor, and the cold-reader monitor register
+these callbacks, including same-session recovery. The fatal two-miss state is
+latched, so a late checkpoint preserved during termination cannot restart the
+stopped work.
 
 ## Independent monitors
 
@@ -102,11 +129,21 @@ valid six-field report. Without this, a deadline inherited from the cut-off
 call could stop the recovery seconds after it starts: the default cap equals
 two checkpoint intervals.
 
-Once a provider process has exited, its monitors stop at the exit time. A
-semantic deadline, silence interval, or call cap that passes only while the
-runner is still reading output the provider already wrote does not discard
-that output. Reading it stays bounded by the cap or 15 seconds after exit,
-whichever is later.
+Once a provider process has been confirmed to have exited before the deadline,
+its monitors stop at the confirmed exit time. A semantic deadline, silence
+interval, or call cap that passes only while the runner is still reading output
+the provider already wrote does not discard that output. Reading it stays
+bounded by the cap or 15 seconds after exit, whichever is later. By contrast,
+an independent deadline watchdog thread synchronized with group termination
+enforces the live-call cap even if a synchronous journal `fsync` stalls the
+main loop: exits that are not confirmed before the deadline never receive
+exit-drain grace, and post-deadline chunks are journaled raw for diagnostics
+without being accepted as valid output. Queued chunks carry their receive
+timestamp and a bounded batch of timely already-queued events is serviced
+before advancing the semantic monitor to the current wall clock, preventing a
+timely checkpoint from losing to a two-miss stop while queued behind disk
+latency (while still rejecting late queued checkpoints). Synchronous filesystem
+latency itself has no hard wall-clock bound.
 
 ### Stream liveness
 
@@ -179,10 +216,16 @@ only of protocol controls is not substantive, including a second verdict line
 left over after stripping the final verdict. Substantive text may quote controls.
 
 Before validation the runner drops blank lines ahead of the checkpoint and
-converts CRLF line endings. Nothing else is normalized: an indented
-`CHECKPOINT` line or a padded verdict line is still rejected. Unicode line
-separators (U+2028, U+2029, U+0085) inside a report are ordinary text, not
-event boundaries.
+converts CRLF line endings. Report parsing uses LF-only line boundaries across
+checkpoints, verdicts, bodies, validation, and oversized Codex tails; Unicode
+line separators (U+2028, U+2029, U+0085) inside a report remain ordinary text,
+not event or report line boundaries. Nothing else is normalized: an indented
+`CHECKPOINT` line, unknown/extra/indented lines inside the checkpoint block, or
+a padded verdict line is rejected. `tentative_verdict` remains a required
+non-empty free-form field. Inside backtick or tilde code fences, examples
+of checkpoints, verdicts and Danger Pass findings have no protocol effect.
+The final vote must be outside any fence. Code can be a substantive answer
+if the fence has content.
 
 A Codex `error` event fails the turn only if no later `turn.completed`
 supersedes it, because Codex reports retried stream reconnects the same way.
@@ -199,6 +242,8 @@ unfinished research reports and subsequent bounded tranches. Do not allocate a
 fresh research session just because a tranche completed normally. Freeze model
 selection for these sessions and their recovery calls.
 
+Each `--context` file must be a regular UTF-8 file of at most 64,000,000
+bytes. The same byte ceiling applies when checking the final digest.
 A session's first call carries the `--context` documents and the whole debate
 so far. Each resumed research call sends the rules, the question, and only the
 turns since that participant's last report; it names the document paths so the
@@ -287,11 +332,17 @@ The synthesis prompt shows the literal `CHECKPOINT`/`END CHECKPOINT` block and
 ends by asking for it, since the validator accepts nothing looser.
 
 On synthesis failure, make one bounded same-session report-recovery attempt,
-then fall back to a substantive agreed answer if recovery fails. The fallback,
-also used by `--no-synthesize`, is all N final agreeing reports, each labelled
-with its author: the last report alone is often a short endorsement of peers.
-Bare verdict-only text cannot become an empty displayed answer. Retain the
-agreed content through recovery and fallback.
+then fall back to a substantive agreed answer if recovery fails. Oversized
+synthesis dissent (`VERDICT: DISAGREE` above 40,000 bytes) is classified as
+dissent before the size guard so synthesis recovery never requests compression
+toward `VERDICT: DISAGREE`. Claude research, blind-pin, synthesis, and
+cold-reader sessions are marked started only after `subprocess.Popen` succeeds
+(and for non-zero turn-1 exits only if stream events arrived), so a pre-spawn
+`OSError` or journal failure never triggers a bogus `--resume` recovery call.
+The fallback, also used by `--no-synthesize`, is all N final agreeing reports,
+each labelled with its author: the last report alone is often a short
+endorsement of peers. Bare verdict-only text cannot become an empty displayed
+answer. Retain the agreed content through recovery and fallback.
 
 ## Blind Turn-0 pins, Danger Pass, and isolated cold reader
 
@@ -304,43 +355,65 @@ changing Protocol 3 durability, checkpointing, or recovery semantics:
   `--participants` / `--first` order) files an independent Turn-0 pin in its own
   stable session with zero peer output shown. Phase 0 is classified as research
   (respecting `--subagents N` when set), and every Phase-0 prompt explicitly
-  fences runner artifact paths for both parent and sub-agents. Each pin's full
-  UTF-8 SHA-256 and body SHA-256 are logged immediately to `debate.progress.md`
-  and persisted atomically to private (`0600`) `debate.progress.md.pins.json`
-  before the next step. Blind pins never satisfy unanimous consensus or stall
-  detection on their own; Round 1 always runs once all N pins are revealed,
-  delivering every peer's hashed blind pin on each participant's first post-pin
-  turn without repeating documents or that participant's own pin. As with native
-  delegation controls, artifact fencing is prompt- and session-enforced (not an
-  OS filesystem sandbox), since provider processes run under the same OS account.
-- **`--danger-pass`**: implies `--blind-pins`, computes raw-byte SHA-256 hashes
-  for every `--context` file before launch (binding prompts, manifest, and
-  transcript to exact versions, disambiguating duplicate basenames), checks
-  start-vs-end SHA-256 equality at completion using the same lookup path (printing
-  an explicit warning to `stderr` even under `--no-save` on mismatch or
-  unreadable target; endpoint equality does not rule out a transient mid-run edit
-  and restore), and enforces an adversarial falsification mandate whose validator
-  requires at least one structured verdict line (`<Part>: CLEAR|FIX|BLOCKS <finding>`
-  or `CLEAR|FIX|BLOCKS: <finding>`) in every completed report body.
-  A body line such as `**Lemma 2: FIX, supply the base case.**` or
-  `- **Lemma 3: CLEAR.** Checked all three cases.` is accepted. A bare
-  heading, formatting alone or a rationale on a later line does not count.
-  This flexibility applies only to body findings. The last line still needs
-  the exact unformatted consensus verdict.
+  fences all canonical runner artifact paths (including
+  `.cold-reader-stream.jsonl` when `--cold-reader` is enabled) plus native
+  provider session/memory stores (`~/.claude/`, `~/.codex/`, `~/.gemini/`) for
+  both parent and sub-agents. Each pin's full UTF-8 SHA-256 and body SHA-256
+  are logged immediately to `debate.progress.md` and persisted atomically to
+  private (`0600`) `debate.progress.md.pins.json` before the next step. Blind
+  pins never satisfy unanimous consensus or stall detection on their own; Round
+  1 always runs once all N pins are revealed, delivering every peer's hashed
+  blind pin on each participant's first post-pin turn without repeating
+  documents or that participant's own pin. As with native delegation controls,
+  artifact and native-store fencing is prompt- and session-enforced (not an OS
+  filesystem sandbox), since provider processes run under the same OS account.
+  If artifacts are placed inside the audited git repository or a `--context`
+  directory, the runner emits an explicit warning to `stderr` and the progress
+  log because routine recursive searches can reach them; place `--save` and
+  `--progress` outside the audited tree for stronger separation.
+- **`--danger-pass`**: implies `--blind-pins`, opens every `--context` file
+  nonblocking (`O_RDONLY | O_NONBLOCK`) with a descriptor regular-file
+  (`S_ISREG`) check to compute raw-byte SHA-256 hashes before launch (rejecting
+  FIFOs/devices without hanging, disambiguating duplicate basenames, and
+  omitting SHA-256 citation instructions when no `--context` files are supplied),
+  re-verifies start-vs-end SHA-256 equality at completion using the same lookup
+  path and regular-file descriptor check, and durably records
+  `context_hash_status` (`matched`, `mismatched`, or `unchecked` on abort or
+  interruption) in the manifest, progress log, and transcript. On mismatch or
+  unreadable target, the runner prints an explicit warning to `stderr` even
+  under `--no-save` without changing exit status 0 (endpoint equality does not
+  rule out a transient mid-run edit and restore). The validator enforces
+  syntactic Danger Pass findings requiring at least one unfenced structured
+  verdict line (`<Part>: CLEAR|FIX|BLOCKS. <finding>`, `CLEAR|FIX|BLOCKS:
+  <finding>`, or a three-cell Markdown table row) in every completed report
+  body. Lines such as `**Lemma 2: FIX, supply the base case.**`,
+  `- **Lemma 3: CLEAR.** Checked all three cases.`, `> Section 2: Part B: FIX —
+  repair bound.`, or `| Lemma 1 | CLEAR | Checked finite case. |` are accepted;
+  prose false positives (`Note: FIX the typo`, `CLEAR-cut`, `Q: FIX, CLEAR or
+  BLOCKS?`), headings, fenced examples, bare tags, or rationales on a later
+  line are rejected. This syntactic check does not certify semantic truth, and
+  the final line still requires the exact unformatted consensus verdict.
 - **`--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`**: after
   consensus and a successful synthesis (incompatible with `--no-synthesize`, and
   skipped with an explicit `SKIPPED` audit entry if synthesis fails and falls
   back to peer-attributed `agreed_turns()`), launches a fresh isolated session
   (default: first participant other than the synthesizer; or an explicit provider
-  including a third provider outside `--participants`) streaming into its own
-  private `.cold-reader-stream.jsonl` journal with `subagents=0`. It receives
-  only the original question, `--context` documents, candidate synthesis, and a
-  prompt fence listing runner artifact paths; debate transcript, blind pins, and
-  peer identities are withheld. Isolation is prompt- and session-enforced (not an
-  OS filesystem sandbox). If consensus is not reached, the cold reader is skipped.
-  Cold-reader failure after bounded recovery (respecting the two-miss semantic
-  latch) is recorded without discarding the agreed answer, and interruptions
-  during cold reading preserve the agreed answer in the saved snapshot.
+  including a third provider outside `--participants`, which is also recorded in
+  `## Models`) streaming into its own private `.cold-reader-stream.jsonl`
+  journal with `subagents=0`. It receives only the original question,
+  `--context` documents, candidate synthesis, and a provider-neutral prompt
+  fence listing runner artifacts (`.*-stream.jsonl` wildcard, never participant
+  journal filenames) plus native provider stores (`~/.claude/`, `~/.codex/`,
+  `~/.gemini/`); debate transcript, blind pins, and peer identities are
+  withheld. Isolation is prompt- and session-enforced (not an OS filesystem
+  sandbox, and candidate synthesis text is still model-written). If consensus is
+  not reached, the cold reader is skipped. Any ordinary cold-reader failure on
+  either attempt (including post-preflight `OSError` spawn or journal failures
+  and the two-miss semantic latch) records `FAILED` without discarding the
+  agreed synthesis and still completes Danger Pass hash re-verification and
+  `seal_completion()` where I/O permits; interruptions during cold reading
+  preserve the agreed answer and record `unchecked` hash status in the saved
+  snapshot.
 
 ## Report size and compression
 
@@ -367,11 +440,24 @@ does not get another attempt. A change to a known final verdict fails
 validation. Only the validated report is counted and delivered. The runner
 does not infer a vote from an interim checkpoint.
 
-The delivery guard applies to output. A CLI receiving the full request on
-stdin does not guarantee its service delivered all input to the model.
-If a participant reports missing context, check what was available before
-relying on its conclusions. For large reviews, put only the primary documents
-in `--context` and use accessible paths for ancillary references.
+The delivery guard applies to output. During one large review Gemini reported
+missing instructions, and the local `agy` record showed truncation at 192,000
+UTF-8 bytes. This observation does not establish a universal service limit.
+The runner defaults to 180,000 UTF-8 bytes per Gemini prompt. The manifest
+records the limit selected by `--gemini-prompt-max-bytes` or
+`CONSENSUS_GEMINI_PROMPT_MAX_BYTES`. Raise it only after verifying delivery.
+
+Before reserving files, the runner checks the known inputs. Before each
+`agy` launch, including recovery, it checks the complete message again.
+Oversize requests are rejected without sending a partial prompt or
+attempting recovery for an unsent turn. Synthesis overflow publishes the
+final agreeing turns and skips the cold reader. Cold-reader overflow retains
+the synthesis and marks the audit `FAILED`. Prompts place fences, question,
+task, candidate answer, and verdict cues ahead of bulk `--context`, which is
+wrapped in an explicit untrusted-data fence. For large reviews, pass only
+primary documents via `--context` and reference large ancillary files by path.
+Even within these guards, a CLI receiving a request on stdin does not certify
+how much context a remote service exposes to its model.
 
 ## Process lifecycle
 
@@ -385,7 +471,10 @@ A signal the caller already ignores stays ignored, so a debate started under
 
 Cleanup tolerates a provider that has exited but is not yet reaped. On macOS,
 signalling such a process group returns EPERM; the runner reaps it and goes on
-to drain the tail and close the journal.
+to drain the tail and close the journal. Even if group termination itself
+raises an unexpected error inside `_run_streaming`'s `finally` block, the
+runner still runs the bounded tail drain, joins helper threads, closes pipes,
+and closes the journal without masking the original call exception.
 
 During a debate, SIGINT, SIGTERM, and SIGHUP only latch a stop request. The
 runner acts on it at safe polling points: at most about 50 ms while streaming,
@@ -436,7 +525,7 @@ Neither changes the returned-report byte guard or semantic checkpoint policy.
 Limits count incoming bytes, not JSONL wrapper overhead or journal size across
 calls. Exceeding a guard fails the call rather than delivering a truncated
 answer. Generic unfiltered capture still has a cumulative 2 MB guard, but the
-Claude/Codex wrappers use filtered streaming instead.
+Claude, Codex, and Gemini wrappers use filtered streaming instead.
 
 The reader queue holds at most 64 chunks, each at most 65,536 bytes (64 KiB).
 After process cleanup, the final tail-drain loop has a five-second budget and
@@ -469,7 +558,7 @@ reports, manifests, and transcripts may also contain sensitive context and
 must remain private until reviewed. File modes are not isolation from tools
 running as the same user.
 
-Prompts and context reach both CLIs through stdin. A question supplied
+Prompts and context reach all active provider CLIs through stdin. A question supplied
 positionally to the runner itself remains visible in its command line. No
 private diagnostic material should enter public source or release artifacts.
 
@@ -486,14 +575,21 @@ Per-run `CONSENSUS_CLAUDE_MODEL`, `CONSENSUS_CLAUDE_EFFORT`,
 `CONSENSUS_GEMINI_MODEL`, `CONSENSUS_GEMINI_EFFORT`, and inline
 `--participants provider[:model[:effort]]` overrides are supported.
 For Gemini (`agy`), `--effort` is passed only when an explicit effort override
-is supplied, avoiding CLI errors on effort-suffixed or fixed-effort slugs.
+is supplied, avoiding CLI errors on effort-suffixed or fixed-effort slugs; a
+model-only Gemini override without an explicit effort records `effort:
+"model-derived"` instead of falsely reporting the default slug's `xhigh`.
 
 `--list-providers` probes installed CLIs (`claude auth status`,
 `codex login status`, `agy usage`) with bounded timeouts to report active
-subscriptions as JSON. Interactive TTY runs without `--participants` (or with
-`--pick`) prompt the user to select 2 or 3 authenticated providers and optional
-overrides. `--resolve-models` prints the fixed/overridden selection without
-probing subscriptions or starting a participant. The manifest records active
+subscriptions as JSON (treating Claude non-JSON `"Not logged in"` and non-dict
+JSON as unavailable, excluding Codex API-key-only logins from subscription
+availability, and accepting `agy` quota output containing `"Last sign in"`).
+Interactive TTY runs without `--participants` (or with `--pick`) prompt the
+user to select 2 or 3 authenticated providers and optional overrides; `--pick`
+is rejected alongside `--no-prompt` or `--participants`, and EOF on `/dev/tty`
+aborts cleanly instead of silently applying defaults. `--resolve-models` prints
+the fixed/overridden selection without probing subscriptions or starting a
+participant. The manifest records active
 participants, synthesizer, consensus/stall counts, IDs, efforts, provenance
 (`source`, `effort_source`), protocol version, and effective limits. Freeze
 this selection through research, recovery, compression, and synthesis. CLI

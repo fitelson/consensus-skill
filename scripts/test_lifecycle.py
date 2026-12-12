@@ -119,10 +119,16 @@ if mode == "observer-burst":
 counter_path = root / (provider + ".count")
 count = int(counter_path.read_text()) + 1 if counter_path.exists() else 1
 counter_path.write_text(str(count), encoding="utf-8")
-resumed = "--resume" in args if provider == "claude" else "resume" in args
+resumed = (
+    "--resume" in args if provider == "claude"
+    else ("--conversation" in args if provider == "agy" else "resume" in args)
+)
 if provider == "claude":
     flag = "--resume" if resumed else "--session-id"
     session = args[args.index(flag) + 1]
+elif provider == "agy":
+    session = (args[args.index("--conversation") + 1] if resumed
+               else "22222222-2222-4222-8222-222222222222")
 else:
     session = args[-2] if resumed else "11111111-1111-4111-8111-111111111111"
 append("calls.jsonl", {
@@ -132,6 +138,8 @@ append("calls.jsonl", {
     "thinking_disabled": os.environ.get("CLAUDE_CODE_DISABLE_THINKING") == "1",
     "argv": args,
 })
+if provider == "agy":
+    print(json.dumps({"event": "init", "conversation_id": session}), flush=True)
 if provider == "codex":
     if mode == "healthy-tail" and not resumed:
         os.write(2, b"startup before queued controls\n")
@@ -343,7 +351,7 @@ def worker(action):
 
     def recorded_popen(command, *args, **kwargs):
         executable = command[0]
-        if executable in {"claude", "codex"}:
+        if executable in {"claude", "codex", "agy"}:
             resolved = shutil.which(executable, path=os.environ["PATH"])
             if resolved != str(root / "bin" / executable):
                 raise AssertionError("attempt to launch a nonfixture provider")
@@ -456,13 +464,19 @@ def worker(action):
                     stream_journal=root / "journal.jsonl",
                     checkpoint_report=stats["tail_checkpoints"].append,
                 )
-            elif action in {"claude-eof", "codex-eof", "codex-fifo", "codex-fifo-stop"}:
+            elif action in {"claude-eof", "codex-eof", "gemini-eof", "codex-fifo", "codex-fifo-stop"}:
                 resumed = os.environ.get("LIFECYCLE_RESUME") == "1"
                 session = "11111111-1111-4111-8111-111111111111"
                 if action == "claude-eof":
                     runner.run_claude(
                         "offline fixture", 0 if resumed else 100, timeout=CALL_CAP,
                         session_id=session, resume=resumed, stream_journal=root / "journal.jsonl",
+                    )
+                elif action == "gemini-eof":
+                    runner.run_gemini(
+                        "offline fixture", timeout=CALL_CAP,
+                        session={"id": session} if resumed else {},
+                        stream_journal=root / "journal.jsonl",
                     )
                 else:
                     runner.run_codex(
@@ -571,7 +585,7 @@ class LifecycleTests(unittest.TestCase):
         root = self.root / str(self.sequence)
         (root / "bin").mkdir(parents=True)
         (root / "tmp").mkdir()
-        for name in ("claude", "codex", "fixture"):
+        for name in ("claude", "codex", "agy", "fixture"):
             executable = root / "bin" / name
             executable.write_text("#!" + sys.executable + "\n" + FAKE_CLI,
                                   encoding="utf-8")
@@ -811,6 +825,9 @@ class LifecycleTests(unittest.TestCase):
     def test_codex_eof_before_exit_honors_fresh_and_resumed_caps(self):
         self.assert_capped_eof("codex")
 
+    def test_gemini_eof_before_exit_honors_fresh_and_resumed_caps(self):
+        self.assert_capped_eof("gemini")
+
     def assert_start_failure(self, index):
         outcome = self.drive("startup", "startup", fail_start=index)
         self.assertEqual(outcome["stats"].get("exception"), "RuntimeError")
@@ -917,6 +934,46 @@ class ExitedProviderTests(unittest.TestCase):
 
     BURST = "x" * 400000 + "\nFINAL-REPORT\n"
 
+    def test_cap_and_second_semantic_deadline_coincide(self):
+        monitor = self.runner.CheckpointMonitor(interval=0.25)
+        with self.assertRaises((subprocess.TimeoutExpired, RuntimeError)):
+            self.runner._run_streaming(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                dict(os.environ), 0.5, semantic_monitor=monitor)
+        self.assertEqual(monitor.misses, 2)
+        self.assertTrue(monitor.failed)
+
+    def test_exit_during_fsync_stops_the_semantic_clock(self):
+        monitor = self.runner.CheckpointMonitor(interval=0.3)
+        real_fsync = os.fsync
+        def delayed(fd):
+            if not delayed.stalled:
+                delayed.stalled = True
+                time.sleep(0.8)
+            return real_fsync(fd)
+        delayed.stalled = False
+        with mock.patch.object(os, "fsync", delayed):
+            code, out, _ = self.runner._run_streaming(
+                [sys.executable, "-c", "import time; print('ok', flush=True); time.sleep(0.06)"],
+                dict(os.environ), 2, semantic_monitor=monitor, stream_journal=self.root / "exit.jsonl")
+        self.assertEqual((code, out), (0, "ok\n"))
+        self.assertFalse(monitor.failed)
+
+    def test_interrupt_after_dequeue_still_journals_chunk(self):
+        runner = self.runner
+        class StopOnRead(queue.Queue):
+            def get(self, *args, **kwargs):
+                item = super().get(*args, **kwargs)
+                if item[1]:
+                    runner._latch_shutdown(signal.SIGTERM)
+                return item
+        journal = self.root / "stop-on-read.jsonl"
+        with mock.patch.object(queue, "Queue", StopOnRead), self.assertRaises(KeyboardInterrupt):
+            runner._run_streaming(
+                [sys.executable, "-c", "import time; time.sleep(.1); print('tail', flush=True)"],
+                dict(os.environ), 2, stream_journal=journal)
+        self.assertIn("tail", journal.read_text())
+
     def setUp(self):
         self.runner = load_runner()
         temporary = tempfile.TemporaryDirectory(prefix="consensus-exited-")
@@ -978,6 +1035,211 @@ class ExitedProviderTests(unittest.TestCase):
         self.assertEqual((code, stdout), (3, ""))
         self.assertTrue(stderr.endswith("error: bad model\n"))
         self.assertLessEqual(len(stderr), self.runner.STDERR_TAIL_CHARS)
+
+    def test_late_provider_output_during_blocking_fsync_is_rejected_without_exit_grace(self):
+        # F2 regression: provider budget is 0.4s; first journal fsync stalls past the
+        # deadline (0.9s) while provider ignores SIGTERM, writes late output at 0.65s,
+        # and exits. Runner MUST reject with TimeoutExpired and never accept late output.
+        script = (
+            "import signal, sys, time; "
+            "signal.signal(signal.SIGTERM, lambda *_: None); "
+            "sys.stdout.write('START\\n'); sys.stdout.flush(); "
+            "time.sleep(0.65); "
+            "sys.stdout.write('LATE_AGREE\\n'); sys.stdout.flush()"
+        )
+        real_fsync = os.fsync
+        stalled = {"done": False}
+
+        def blocking_first_fsync(fd):
+            if not stalled["done"]:
+                stalled["done"] = True
+                time.sleep(0.95)
+            return real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", blocking_first_fsync):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.runner._run_streaming(
+                    [sys.executable, "-c", script], dict(os.environ), 0.4,
+                    stream_journal=self.root / "late-journal.jsonl",
+                )
+        self.assertTrue(stalled["done"])
+
+    def test_on_time_exit_during_blocking_fsync_preserves_output(self):
+        # F2 companion: provider writes burst and exits immediately (~0.05s, well before
+        # the 0.6s deadline), while first fsync blocks for 0.9s spanning the deadline.
+        # Watchdog confirms on-time exit at 0.6s so invariant-6 drain grace preserves output.
+        script = (
+            "import sys; sys.stdout.write('x' * 200000 + '\\nFINAL-REPORT\\n'); "
+            "sys.stdout.flush()"
+        )
+        real_fsync = os.fsync
+        stalled = {"done": False}
+
+        def blocking_first_fsync(fd):
+            if not stalled["done"]:
+                stalled["done"] = True
+                time.sleep(0.9)
+            return real_fsync(fd)
+
+        with mock.patch.object(os, "fsync", blocking_first_fsync):
+            code, stdout, _ = self.runner._run_streaming(
+                [sys.executable, "-c", script], dict(os.environ), 0.6,
+                stream_journal=self.root / "ontime-journal.jsonl",
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(stdout.endswith("FINAL-REPORT\n"))
+        self.assertEqual(len(stdout), 200000 + len("\nFINAL-REPORT\n"))
+
+    def test_queued_timely_checkpoint_serviced_before_two_miss_semantic_deadline(self):
+        # F2 regression: interval=0.45s (2nd miss at 0.90s). Provider emits a startup
+        # chunk that blocks the runner in fsync until ~1.05s, while emitting a valid
+        # CHECKPOINT at ~0.25s (before the 0.90s two-miss deadline). Servicing queued
+        # timely events before ticking to the current clock must accept it.
+        cp_report = (
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+            "new_results: NEW: timely queued checkpoint\ncurrent_obstruction: none\n"
+            "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+            "Body.\nVERDICT: AGREE"
+        )
+        script = (
+            "import json, sys, time; "
+            "print(json.dumps({'type': 'system', 'subtype': 'start'}), flush=True); "
+            "time.sleep(0.25); "
+            f"rep = {cp_report!r}; "
+            "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': rep}]}}), flush=True); "
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': rep}), flush=True)"
+        )
+        real_fsync = os.fsync
+        stalled = {"done": False}
+
+        def stall_first_fsync(fd):
+            if not stalled["done"]:
+                stalled["done"] = True
+                time.sleep(1.05)
+            return real_fsync(fd)
+
+        monitor = self.runner.CheckpointMonitor(interval=0.45)
+        seen = []
+        observer = self.runner.stream_observer("Claude", monitor=monitor, checkpoint_report=seen.append)
+        with mock.patch.object(os, "fsync", stall_first_fsync):
+            code, _, _ = self.runner._run_streaming(
+                [sys.executable, "-c", script], dict(os.environ), 10,
+                stream_journal=self.root / "timely-cp.jsonl",
+                text_observer=observer, semantic_monitor=monitor, capture_output=False,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(monitor.failed)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(self.runner.claude_answer(observer.collected_stdout())[1], cp_report)
+
+    def test_late_queued_checkpoint_does_not_rescue_two_miss_semantic_deadline(self):
+        # Contrast to timely queued checkpoint: checkpoint emitted at 1.0s (AFTER the
+        # 0.8s two-miss deadline) must NOT rescue the latched two-miss stop.
+        cp_report = (
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+            "new_results: NEW: late queued checkpoint\ncurrent_obstruction: none\n"
+            "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+            "Body.\nVERDICT: AGREE"
+        )
+        script = (
+            "import json, sys, time; "
+            "print(json.dumps({'type': 'system', 'subtype': 'start'}), flush=True); "
+            "time.sleep(1.0); "
+            f"rep = {cp_report!r}; "
+            "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': rep}]}}), flush=True); "
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': rep}), flush=True)"
+        )
+        real_fsync = os.fsync
+        stalled = {"done": False}
+
+        def stall_first_fsync(fd):
+            if not stalled["done"]:
+                stalled["done"] = True
+                time.sleep(1.25)
+            return real_fsync(fd)
+
+        monitor = self.runner.CheckpointMonitor(interval=0.4)
+        observer = self.runner.stream_observer("Claude", monitor=monitor)
+        with mock.patch.object(os, "fsync", stall_first_fsync):
+            with self.assertRaisesRegex(RuntimeError, "two consecutive missed"):
+                self.runner._run_streaming(
+                    [sys.executable, "-c", script], dict(os.environ), 10,
+                    stream_journal=self.root / "late-cp.jsonl",
+                    text_observer=observer, semantic_monitor=monitor, capture_output=False,
+                )
+        self.assertTrue(monitor.failed)
+        self.assertEqual(monitor.misses, 2)
+
+    def test_cleanup_drains_tail_and_closes_journal_when_group_termination_raises(self):
+        # F2 regression: if _terminate_process_group raises in finally, the tail drain
+        # and journal.close() must STILL execute, and an original TimeoutExpired must
+        # not be masked by the cleanup exception.
+        script = (
+            "import sys, time; "
+            "sys.stdout.write('TAIL_CHUNK_BEFORE_SLEEP\\n'); sys.stdout.flush(); "
+            "time.sleep(30)"
+        )
+        journal_path = self.root / "cleanup-raises.jsonl"
+        opened_handles = []
+        real_private_open = self.runner.private_open
+
+        def tracking_open(path, *args, **kwargs):
+            handle = real_private_open(path, *args, **kwargs)
+            opened_handles.append(handle)
+            return handle
+
+        with mock.patch.object(self.runner, "private_open", side_effect=tracking_open), \
+                mock.patch.object(self.runner, "_terminate_process_group",
+                                  side_effect=RuntimeError("injected cleanup failure")):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.runner._run_streaming(
+                    [sys.executable, "-c", script], dict(os.environ), 0.35,
+                    stream_journal=journal_path,
+                )
+        self.assertEqual(len(opened_handles), 1)
+        self.assertTrue(opened_handles[0].closed, "journal descriptor was leaked when cleanup raised")
+        self.assertIn("TAIL_CHUNK_BEFORE_SLEEP", journal_path.read_text(encoding="utf-8"))
+
+        # When the provider itself succeeds and cleanup raises, journal still closes
+        # and the cleanup error surfaces instead of being silently dropped.
+        ok_journal = self.root / "cleanup-raises-ok.jsonl"
+        opened_handles.clear()
+        with mock.patch.object(self.runner, "private_open", side_effect=tracking_open), \
+                mock.patch.object(self.runner, "_terminate_process_group",
+                                  side_effect=RuntimeError("injected cleanup failure")):
+            with self.assertRaisesRegex(RuntimeError, "injected cleanup failure"):
+                self.runner._run_streaming(
+                    [sys.executable, "-c", "import sys; sys.stdout.write('OK\\n'); sys.stdout.flush()"],
+                    dict(os.environ), 5, stream_journal=ok_journal,
+                )
+        self.assertEqual(len(opened_handles), 1)
+        self.assertTrue(opened_handles[0].closed)
+        self.assertIn("OK", ok_journal.read_text(encoding="utf-8"))
+
+    def test_final_json_event_without_trailing_lf_is_parsed_on_eof(self):
+        # F1(a) end-to-end streaming check: subprocess writes valid JSON with NO trailing LF.
+        rep = (
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+            "new_results: NEW: eof flush\ncurrent_obstruction: none\n"
+            "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+            "Body.\nVERDICT: AGREE"
+        )
+        script = (
+            "import json, sys; "
+            f"rep = {rep!r}; "
+            "sys.stdout.write(json.dumps({'event': 'result', 'result': {'conversation_id': 'cid-eof', 'status': 'SUCCESS', 'response': rep}})); "
+            "sys.stdout.flush()"
+        )
+        session = {"id": None}
+        observer = self.runner.stream_observer("Gemini", session=session)
+        code, _, _ = self.runner._run_streaming(
+            [sys.executable, "-c", script], dict(os.environ), 5,
+            stream_journal=self.root / "eof-no-lf.jsonl",
+            text_observer=observer, capture_output=False,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(session["id"], "cid-eof")
+        self.assertEqual(self.runner.gemini_answer(observer.collected_stdout()), rep)
 
 
 if __name__ == "__main__":

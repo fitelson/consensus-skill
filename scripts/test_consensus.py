@@ -54,7 +54,7 @@ if mode in {"page_images", "large_page_image", "page_images_terminal_error"} and
         raise SystemExit(0)
 
 def answer(verdict, result):
-    progress = "NONE: repeated search" if result == "none" else "NEW: " + result
+    progress = "NONE: repeated search" if result == "none" else "NEW: " + result.split("\n")[0]
     dp_tag = "\nPart 1: FIX (verified in mock danger pass)." if (is_danger_pass and mode != "danger_missing_once") else ""
     if mode == "danger_missing_once" and recovery:
         dp_tag = "\nPart 1: FIX (added on recovery)."
@@ -96,11 +96,17 @@ if call_log:
             "cold_reader": is_cold_reader,
             "blind_pin": is_blind_pin,
             "danger_pass": is_danger_pass,
+            "compression": "COMPRESSION ONLY" in prompt,
+            "keep_disagree": "Keep the exact final line VERDICT: DISAGREE" in prompt,
             "sees_codex_pin": "--- Codex BLIND PIN" in prompt,
             "sees_gemini_pin": "--- Gemini BLIND PIN" in prompt,
             "sees_peer_text": ("Mock Codex report." in prompt or "Mock Gemini report." in prompt),
             "sees_target_hash": "TARGET FILE SHA-256 HASHES" in prompt,
+            "sees_hash_prompt": "SHA-256" in prompt,
             "sees_fence_notice": "FENCED RUNNER ARTIFACTS" in prompt,
+            "sees_cold_journal_in_fence": ".cold-reader-stream.jsonl" in prompt,
+            "sees_native_store_fence": all(p in prompt for p in ("~/.claude/", "~/.codex/", "~/.gemini/")),
+            "sees_untrusted_fence": "BEGIN UNTRUSTED REFERENCE CONTEXT" in prompt,
             "prompt": prompt if os.environ.get("FAKE_CLAUDE_LOG_PROMPT") == "1" else None,
             "prompt_length": len(prompt),
             "thinking_tokens": os.environ.get("MAX_THINKING_TOKENS"),
@@ -117,8 +123,44 @@ if call_log:
             "checkpoint_template": "END CHECKPOINT" in prompt,
         }) + "\n")
 
-if is_synthesis and mode == "synthesis_success":
-    plain("Mock synthesis success.")
+if not is_blind_pin and not is_synthesis and not is_cold_reader:
+    mutate_path = os.environ.get("FAKE_MUTATE_PATH")
+    if mutate_path and os.path.exists(mutate_path):
+        with open(mutate_path, "w", encoding="utf-8") as handle:
+            handle.write("MUTATED DURING RUN\n")
+    unlink_path = os.environ.get("FAKE_UNLINK_PATH")
+    if unlink_path and os.path.exists(unlink_path):
+        os.unlink(unlink_path)
+    fifo_swap = os.environ.get("FAKE_FIFO_SWAP_PATH")
+    if fifo_swap and os.path.exists(fifo_swap):
+        os.unlink(fifo_swap)
+        os.mkfifo(fifo_swap)
+
+if is_synthesis:
+    del_bin = os.environ.get("FAKE_DELETE_BIN_ON_SYNTH")
+    if del_bin and os.path.exists(del_bin):
+        os.unlink(del_bin)
+    break_journal = os.environ.get("FAKE_BREAK_COLD_JOURNAL")
+    if break_journal and os.path.isfile(break_journal):
+        os.unlink(break_journal)
+        os.mkdir(break_journal)
+
+if is_cold_reader and mode == "cold_reader_interrupt":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as handle:
+            handle.write(str(child.pid))
+    while True:
+        print(json.dumps({"type": "system", "subtype": "status"}), flush=True)
+        time.sleep(0.1)
+elif is_synthesis and mode == "synthesis_success":
+    synth_big = int(os.environ.get("FAKE_SYNTH_BIG_BYTES", "0"))
+    plain("Mock synthesis success." + ("\n" + "S" * synth_big if synth_big else ""))
+elif is_synthesis and mode == "synthesis_oversize_dissent" and not recovery:
+    answer("DISAGREE", "dissenting long synthesis " * 2200)
+elif is_synthesis and mode == "synthesis_oversize_dissent" and recovery:
+    plain("Mock synthesis recovered from oversize dissent.")
 elif is_synthesis and mode == "synthesis_control_only":
     plain("VERDICT: DISAGREE")
 elif is_synthesis and mode == "synthesis_recover" and not recovery:
@@ -235,7 +277,9 @@ else:
     if mode == "page_images_terminal_error":
         print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True}), flush=True)
     else:
-        answer("DISAGREE" if recovery and mode != "oversize" else "AGREE", "checkpoint exercised")
+        peer_big = int(os.environ.get("FAKE_PEER_BIG_BYTES", "0"))
+        payload = ("checkpoint exercised\n" + "P" * peer_big) if (peer_big and not is_synthesis and not is_cold_reader) else "checkpoint exercised"
+        answer("DISAGREE" if recovery and mode != "oversize" else "AGREE", payload)
 '''
 
 
@@ -281,14 +325,26 @@ if call_log:
             "sees_peer_text": ("Mock Claude report." in prompt or "Mock Gemini report." in prompt),
             "sees_debate_transcript": "DEBATE TRANSCRIPT:" in prompt,
             "sees_candidate": "CANDIDATE FINAL ANSWER TO AUDIT" in prompt,
+            "sees_native_store_fence": all(p in prompt for p in ("~/.claude/", "~/.codex/", "~/.gemini/")),
+            "sees_participant_journal_name": any(
+                f".{p}-stream.jsonl" in prompt for p in ("claude", "codex", "gemini")
+            ),
             "subagent_rule": "- Sub-agents:" in prompt,
-            "recovery": "EXTERNAL RECOVERY TRANCHE" in prompt or "COLD READER RECOVERY:" in prompt,
+            "recovery": "EXTERNAL RECOVERY TRANCHE" in prompt or "COLD READER RECOVERY:" in prompt or "SYNTHESIS RECOVERY:" in prompt,
+            "compression": "COMPRESSION ONLY" in prompt,
+            "keep_disagree": "Keep the exact final line VERDICT: DISAGREE" in prompt,
             "creates_files": "write longer material to a project file" in prompt,
         }) + "\n")
 pid_file = os.environ.get("FAKE_CODEX_PID_FILE")
 if pid_file:
     with open(pid_file, "w", encoding="utf-8") as handle:
         handle.write(str(os.getpid()))
+if is_blind_pin and os.environ.get("FAKE_CODEX_WAIT_ON_PIN") == "1":
+    ready_file = os.environ.get("FAKE_CODEX_READY_FILE")
+    if ready_file:
+        open(ready_file, "w", encoding="utf-8").close()
+    while True:
+        time.sleep(0.1)
 if mode == "leader_exits":
     child = subprocess.Popen([
         sys.executable, "-c", "import time; time.sleep(30)"
@@ -331,12 +387,27 @@ with open(out, "w", encoding="utf-8") as handle:
     if mode == "line_separators":
         report = report.replace("Mock Codex report.", "Mock Codex report: a\u2028b\u2029c\x85d.")
     if is_synthesis:
-        report = (
-            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
-            "new_results: NEW: codex synthesis\ncurrent_obstruction: none\n"
-            "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
-            "Mock Codex synthesis.\nVERDICT: AGREE\n"
-        )
+        if mode == "synthesis_oversize_dissent" and "resume" not in sys.argv:
+            report = (
+                "CHECKPOINT\nelapsed: 1s\ntentative_verdict: DISAGREE\n"
+                "new_results: NEW: codex dissent\ncurrent_obstruction: none\n"
+                "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+                + ("D" * 45000) + "\nVERDICT: DISAGREE\n"
+            )
+        elif mode == "synthesis_oversize_dissent" and "resume" in sys.argv:
+            report = (
+                "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+                "new_results: NEW: codex synthesis recovered\ncurrent_obstruction: none\n"
+                "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+                "Mock Codex synthesis recovered from oversize dissent.\nVERDICT: AGREE\n"
+            )
+        else:
+            report = (
+                "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\n"
+                "new_results: NEW: codex synthesis\ncurrent_obstruction: none\n"
+                "next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+                "Mock Codex synthesis.\nVERDICT: AGREE\n"
+            )
     handle.write(report)
 if mode == "retried_error":
     # Codex reports a retried stream reconnect as a top-level error event.
@@ -352,6 +423,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 
 if sys.argv[1:2] == ["usage"]:
     if os.environ.get("FAKE_AGY_AUTH") == "unauthenticated":
@@ -363,6 +435,12 @@ if sys.argv[1:2] == ["usage"]:
 raw_stdin = sys.stdin.read().strip()
 msg = json.loads(raw_stdin.splitlines()[0]) if raw_stdin else {}
 prompt = msg.get("message", {}).get("content", "")
+raw_prompt_bytes = len(prompt.encode("utf-8"))
+trunc_limit = int(os.environ.get("FAKE_AGY_TRUNCATE_BYTES", "0"))
+truncated = False
+if trunc_limit > 0 and raw_prompt_bytes > trunc_limit:
+    truncated = True
+    prompt = prompt.encode("utf-8")[:trunc_limit].decode("utf-8", errors="ignore")
 mode = os.environ.get("FAKE_AGY_MODE", "success")
 is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
 is_cold_reader = "COLD READER AUDIT:" in prompt
@@ -371,16 +449,19 @@ is_danger_pass = "Danger Pass" in prompt
 is_recovery = ("EXTERNAL RECOVERY TRANCHE" in prompt
                or "SYNTHESIS RECOVERY:" in prompt
                or "COLD READER RECOVERY:" in prompt)
-cid = "00000000-0000-4000-8000-000000000002"
-if "--conversation" in sys.argv:
-    cid = sys.argv[sys.argv.index("--conversation") + 1]
+resumed = "--conversation" in sys.argv
+cid = sys.argv[sys.argv.index("--conversation") + 1] if resumed else str(uuid.uuid4())
 
 call_log = os.environ.get("FAKE_AGY_CALL_LOG")
 if call_log:
     with open(call_log, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "argv": sys.argv[1:],
+            "conversation_id": cid,
+            "resumed": resumed,
             "prompt_length": len(prompt),
+            "prompt_bytes": raw_prompt_bytes,
+            "truncated": truncated,
             "synthesis": is_synthesis,
             "cold_reader": is_cold_reader,
             "blind_pin": is_blind_pin,
@@ -389,6 +470,12 @@ if call_log:
             "compression": "COMPRESSION ONLY" in prompt,
             "delivery_reason": "Validation failed: Report exceeds conservative" in prompt,
             "missing_controls": "Validation failed: Missing or malformed final verdict" in prompt,
+            "sees_question": "QUESTION:" in prompt,
+            "sees_task": ("YOUR TASK THIS TURN:" in prompt or "FINAL AGREED ANSWER:" in prompt or "COLD READER AUDIT:" in prompt),
+            "sees_verdict_cue": "VERDICT: AGREE" in prompt,
+            "sees_untrusted_fence": "BEGIN UNTRUSTED REFERENCE CONTEXT" in prompt,
+            "sees_cold_journal_in_fence": ".cold-reader-stream.jsonl" in prompt,
+            "sees_native_store_fence": all(p in prompt for p in ("~/.claude/", "~/.codex/", "~/.gemini/")),
             "sees_claude_pin": "--- Claude BLIND PIN" in prompt,
             "sees_codex_pin": "--- Codex BLIND PIN" in prompt,
             "sees_claude_turn": "--- Claude said ---" in prompt,
@@ -415,12 +502,20 @@ if pid_file:
 
 print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "tools": []}}), flush=True)
 
+if is_cold_reader and not is_recovery and os.environ.get("FAKE_DELETE_AGY_ON_COLD_FIRST"):
+    del_path = os.environ["FAKE_DELETE_AGY_ON_COLD_FIRST"]
+    if os.path.exists(del_path):
+        os.unlink(del_path)
+    bad = "CHECKPOINT\nelapsed: 1s\ntentative_verdict: AGREE\nnew_results: NEW: partial\ncurrent_obstruction: none\nnext_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\nMissing verdict line."
+    print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": bad}}), flush=True)
+    raise SystemExit(0)
+
 if is_synthesis and mode == "synthesis_recover" and not is_recovery:
     time.sleep(20)
 if is_cold_reader and mode == "cold_reader_recover" and not is_recovery:
     time.sleep(20)
 
-if mode == "interrupt" and not is_recovery:
+if (mode == "interrupt" or (is_cold_reader and mode == "cold_reader_interrupt")) and not is_recovery:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
     if child_pid_file:
@@ -548,7 +643,7 @@ def assert_process_gone(pid):
 
 
 def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
-             max_rounds=1, expected_code=0, extra_env=None):
+             max_rounds=1, expected_code=0, extra_env=None, stderr_box=None, cwd=None):
     save = root / f"{name}.md"
     progress = root / f"{name}.progress.md"
     env = dict(os.environ)
@@ -559,6 +654,7 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
         "CONSENSUS_CODEX_REASONING_EFFORT",
         "CONSENSUS_GEMINI_MODEL",
         "CONSENSUS_GEMINI_EFFORT",
+        "CONSENSUS_GEMINI_PROMPT_MAX_BYTES",
     ):
         env.pop(key, None)
     env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
@@ -566,7 +662,7 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
     if extra_env:
         env.update(extra_env)
     command = [
-        str(RUNNER), "--quiet", "--max-rounds", str(max_rounds),
+        sys.executable, str(RUNNER), "--quiet", "--max-rounds", str(max_rounds),
         "--claude-report-deadline", "1",
         "--claude-recovery-timeout", "2", "--save", str(save),
         "--progress", str(progress),
@@ -579,10 +675,13 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
     proc = subprocess.run(
         command,
         env=env,
+        cwd=cwd,
         capture_output=True,
         text=True,
         timeout=30,
     )
+    if stderr_box is not None:
+        stderr_box.append(proc.stderr)
     if proc.returncode != expected_code:
         raise AssertionError(proc.stderr or proc.stdout)
     manifest = Path(str(progress) + ".protocol.json")
@@ -607,6 +706,11 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
 
 
 def main():
+    # No inherited fake-provider actions or prompt budgets, especially
+    # paths used by the mutation and missing-provider fixtures.
+    for key in list(os.environ):
+        if key.startswith("FAKE_") or key == "CONSENSUS_GEMINI_PROMPT_MAX_BYTES":
+            os.environ.pop(key)
     with tempfile.TemporaryDirectory(prefix="consensus-skill-test-") as tmp:
         root = Path(tmp)
         docs = root / "model-docs"
@@ -989,14 +1093,18 @@ def main():
         assert synth_calls[1]["checkpoint_template"] and not synth_calls[1]["creates_files"]
         assert synth_calls[1]["prompt_length"] < synth_calls[0]["prompt_length"]
 
+        rejected_log = root / "rejected-synth-calls.jsonl"
         failed_progress, _, failed_transcript = run_case(
             root,
             fake_bin,
             "synthesis-fallback",
             "synthesis_fail",
             synthesize=True,
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(rejected_log)},
         )
-        assert "synthesis recovery failed" in failed_progress
+        assert "synthesis recovery skipped" in failed_progress
+        assert "established no resumable synthesis session" in failed_progress
+        assert sum(json.loads(row)["synthesis"] for row in rejected_log.read_text().splitlines()) == 1
         agreed_body = failed_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
         assert "Claude (agreed):" in agreed_body and "Mock Claude report." in agreed_body
         assert "Codex (agreed):" in agreed_body and "Mock Codex report." in agreed_body
@@ -1305,8 +1413,20 @@ def main():
         )
         deliveries = [json.loads(line) for line in delivery_log.read_text().splitlines()]
         assert len(deliveries) == 12, deliveries  # pin, debate, synthesis, cold read
-        for index in range(0, 12, 3):
+        # Pin, synthesis, and cold reader must each start a DISTINCT fresh agy
+        # session (no --conversation), while debate resumes the pin session and
+        # every retry/compression resumes its own phase's conversation_id.
+        pin_cid = deliveries[0]["conversation_id"]
+        synth_cid = deliveries[6]["conversation_id"]
+        cold_cid = deliveries[9]["conversation_id"]
+        assert not deliveries[0]["resumed"]
+        assert deliveries[3]["resumed"] and deliveries[3]["conversation_id"] == pin_cid
+        assert not deliveries[6]["resumed"] and synth_cid != pin_cid
+        assert not deliveries[9]["resumed"] and cold_cid not in {pin_cid, synth_cid}
+        expected_cids = [pin_cid, pin_cid, synth_cid, cold_cid]
+        for phase_idx, index in enumerate(range(0, 12, 3)):
             live, retry, compact = deliveries[index:index + 3]
+            phase_cid = expected_cids[phase_idx]
             assert not live["recovery"] and retry["missing_controls"]
             assert retry["recovery"] and not retry["compression"]
             assert compact["recovery"] and compact["compression"] and compact["delivery_reason"]
@@ -1314,7 +1434,7 @@ def main():
             assert not compact["sees_peer_text"] and not compact["sees_candidate"]
             for item in (retry, compact):
                 argv = item["argv"]
-                assert argv[argv.index("--conversation") + 1] == "00000000-0000-4000-8000-000000000002"
+                assert item["resumed"] and argv[argv.index("--conversation") + 1] == phase_cid
         assert delivery.count("compression requested") == 4
         assert delivery.count("40872 bytes") == 4
         assert "CONSENSUS REACHED" in delivered and "OVERSIZE-PAYLOAD" not in delivered
@@ -1341,28 +1461,38 @@ def main():
         )
         assert "simulated gemini failure" in gerr_progress and "CONSENSUS REACHED" not in gerr_transcript
 
+        # Within-limit Gemini prompts preserve flat resumed context, place
+        # question/task/verdict cues before fenced untrusted context, and avoid
+        # hitting the observed 192,000-byte agy transport truncation ceiling.
+        gemini_context = root / "gemini-context.txt"
+        gemini_context.write_text("x" * 100_000, encoding="utf-8")
         agy_ctx_log = root / "gemini-context.jsonl"
         run_case(
             root, fake_bin, "gemini-flat-context", "disagree", max_rounds=3,
-            extra_args=["--participants", "claude,gemini", "--context", str(large_context)],
-            extra_env={"FAKE_AGY_MODE": "disagree", "FAKE_AGY_CALL_LOG": str(agy_ctx_log)},
+            extra_args=["--participants", "claude,gemini", "--context", str(gemini_context)],
+            extra_env={"FAKE_AGY_MODE": "disagree", "FAKE_AGY_CALL_LOG": str(agy_ctx_log),
+                       "FAKE_AGY_TRUNCATE_BYTES": "192000"},
         )
         g_records = [json.loads(line) for line in agy_ctx_log.read_text().splitlines()]
-        assert len(g_records) == 3 and g_records[0]["prompt_length"] > 1_200_000
-        assert all(r["prompt_length"] < 20_000 for r in g_records[1:])
-        assert all("--conversation" in r["argv"] for r in g_records[1:])
+        assert len(g_records) == 3 and g_records[0]["prompt_bytes"] > 100_000
+        assert g_records[0]["truncated"] is False
+        assert g_records[0]["sees_question"] and g_records[0]["sees_task"]
+        assert g_records[0]["sees_verdict_cue"] and g_records[0]["sees_untrusted_fence"]
+        assert all(r["prompt_bytes"] < 20_000 for r in g_records[1:])
+        assert all(r["resumed"] and r["conversation_id"] == g_records[0]["conversation_id"] for r in g_records[1:])
 
-        # Verify both trailing peer messages reach the CLI after a large
-        # document, not just that the resulting request is long.
+        # Verify both trailing peer messages reach the CLI within the safe
+        # Gemini prompt limit without truncation.
         long_log = root / "long-peer-input.jsonl"
         run_case(
             root, fake_bin, "gemini-large-peer-input", "success",
             extra_args=["--participants", "claude,codex,gemini",
-                        "--context", str(large_context)],
-            extra_env={"FAKE_AGY_CALL_LOG": str(long_log)},
+                        "--context", str(gemini_context)],
+            extra_env={"FAKE_AGY_CALL_LOG": str(long_log),
+                       "FAKE_AGY_TRUNCATE_BYTES": "192000"},
         )
         sent = json.loads(long_log.read_text())
-        assert sent["prompt_length"] > 1_200_000
+        assert sent["prompt_bytes"] > 100_000 and sent["truncated"] is False
         assert sent["sees_claude_turn"] and sent["sees_codex_turn"]
 
         # --list-providers detects authenticated subscriptions offline.
@@ -1381,11 +1511,16 @@ def main():
 
         # Invalid multi-participant CLI combinations fail with exit 2.
         for bad_args in (
+            ["--resolve-models", "--list-providers"],
+            ["--progress", "", "q"],
             ["--participants", "claude", "--no-save", "q"],
             ["--participants", "claude,codex,gemini,claude", "--no-save", "q"],
             ["--participants", "codex,gemini", "--first", "claude", "--no-save", "q"],
             ["--participants", "codex,gemini", "--synthesizer", "claude", "--no-save", "q"],
             ["--gemini-timeout", "0", "--no-save", "q"],
+            ["--gemini-prompt-max-bytes", "0", "--no-save", "q"],
+            ["--pick", "--no-prompt", "--no-save", "q"],
+            ["--pick", "--participants", "claude,codex", "--no-save", "q"],
         ):
             bad_proc = subprocess.run(
                 [str(RUNNER), *bad_args], capture_output=True, text=True,
@@ -1601,7 +1736,11 @@ def main():
         import hashlib
         for entry in pins_data["blind_pins"]:
             assert entry["sha256"] == hashlib.sha256(entry["text"].encode("utf-8")).hexdigest()
+            expected_body_sha = hashlib.sha256(symbols["report_body"](entry["text"]).encode("utf-8")).hexdigest()
+            assert entry["body_sha256"] == expected_body_sha
+            assert f"body_sha256: {expected_body_sha}" in bp_prog_text
             assert entry["sha256"] in bp_save_text
+        assert "1 pin + 1 turns" in bp_save_text and "synthesis (Claude):" in bp_save_text
         bp_manifest = json.loads(Path(str(bp_progress) + ".protocol.json").read_text(encoding="utf-8"))
         assert bp_manifest["blind_pins"] is True
         assert bp_manifest["danger_pass"] is False
@@ -1741,8 +1880,8 @@ def main():
         assert "missed two consecutive semantic checkpoint deadlines" in cr_2m_prog
         assert "## Cold reader audit (Gemini, verdict: FAILED" in cr_2m_save
 
-        # Regression F3/F4: duplicate basenames disambiguated and context mutation
-        # caught with per-file mismatch + stderr warning even under --no-save.
+        # Regression F4: duplicate basenames disambiguated and REAL context mutation,
+        # unlinking, FIFO handling, and --no-save stderr warnings verified.
         dir_a = root / "sub_a"
         dir_b = root / "sub_b"
         dir_a.mkdir()
@@ -1751,15 +1890,107 @@ def main():
         dup_b = dir_b / "proof.txt"
         dup_a.write_text("Proof A content\n", encoding="utf-8")
         dup_b.write_text("Proof B content\n", encoding="utf-8")
-        _, _, dup_save = run_case(
+        dup_stderr = []
+        dup_prog, _, dup_save = run_case(
             root,
             fake_bin,
             "danger-pass-dup-basenames",
             "success",
             extra_args=["--danger-pass", "--context", str(dup_a), "--context", str(dup_b)],
+            extra_env={"FAKE_MUTATE_PATH": str(dup_a)},
+            stderr_box=dup_stderr,
         )
         assert str(dup_a) in dup_save and str(dup_b) in dup_save
-        assert "end-of-run match" in dup_save
+        assert "(MISMATCH)" in dup_save and "(end-of-run match)" in dup_save
+        assert "status: mismatched" in dup_save and "status: mismatched" in dup_prog
+        assert "WARNING: Danger-pass context file(s) changed" in dup_stderr[0]
+        dup_manifest = json.loads((root / "danger-pass-dup-basenames.progress.md.protocol.json").read_text())
+        assert dup_manifest["context_hash_status"] == "mismatched"
+        assert dup_manifest["context_files_unchanged"] is False
+        by_raw = {item["raw_path"]: item for item in dup_manifest["context_hashes_after"]}
+        assert by_raw[str(dup_a)]["unchanged"] is False and by_raw[str(dup_b)]["unchanged"] is True
+
+        # Same real mutation under --no-save still warns on stderr and records mismatch.
+        dup_a.write_text("Proof A content\n", encoding="utf-8")
+        nosave_prog = root / "danger-nosave.progress.md"
+        nosave_proc = subprocess.run(
+            [str(RUNNER), "--quiet", "--max-rounds", "1", "--no-synthesize", "--no-save",
+             "--progress", str(nosave_prog), "--danger-pass",
+             "--context", str(dup_a), "--context", str(dup_b), "nosave mutation"],
+            env={**offline_env, "FAKE_CLAUDE_MODE": "success", "FAKE_MUTATE_PATH": str(dup_a)},
+            capture_output=True, text=True, timeout=30,
+        )
+        assert nosave_proc.returncode == 0, nosave_proc.stderr
+        assert "WARNING: Danger-pass context file(s) changed" in nosave_proc.stderr
+        assert str(dup_a) in nosave_proc.stderr
+        nosave_manifest = json.loads(Path(str(nosave_prog) + ".protocol.json").read_text())
+        assert nosave_manifest["context_hash_status"] == "mismatched"
+        assert "status: mismatched" in nosave_prog.read_text(encoding="utf-8")
+
+        # Mid-run unlink produces UNREADABLE + mismatched + stderr warning.
+        unlinked_doc = root / "unlinked-target.txt"
+        unlinked_doc.write_text("Will disappear mid-run.\n", encoding="utf-8")
+        unlink_stderr = []
+        _, _, unlink_save = run_case(
+            root, fake_bin, "danger-pass-unlinked", "success",
+            extra_args=["--danger-pass", "--context", str(unlinked_doc)],
+            extra_env={"FAKE_UNLINK_PATH": str(unlinked_doc)},
+            stderr_box=unlink_stderr,
+        )
+        assert "UNREADABLE" in unlink_save and "(MISMATCH)" in unlink_save
+        assert "WARNING: Danger-pass context file(s) changed" in unlink_stderr[0]
+        unlink_manifest = json.loads((root / "danger-pass-unlinked.progress.md.protocol.json").read_text())
+        assert unlink_manifest["context_hash_status"] == "mismatched"
+        assert unlink_manifest["context_hashes_after"][0]["sha256"] is None
+
+        # FIFO --context at startup rejected nonblocking (exit 2, zero artifacts);
+        # mid-run FIFO swap caught nonblocking on recheck as UNREADABLE/mismatched.
+        startup_fifo = root / "startup.fifo"
+        os.mkfifo(startup_fifo)
+        fifo_save = root / "fifo-rejected.md"
+        fifo_proc = subprocess.run(
+            [str(RUNNER), "--danger-pass", "--save", str(fifo_save),
+             "--context", str(startup_fifo), "fifo startup"],
+            env=offline_env, capture_output=True, text=True, timeout=10,
+        )
+        assert fifo_proc.returncode == 2 and "regular file" in fifo_proc.stderr
+        assert not fifo_save.exists()
+
+        swap_target = root / "swap-to-fifo.txt"
+        swap_target.write_text("Regular file initially.\n", encoding="utf-8")
+        swap_stderr = []
+        _, _, swap_save = run_case(
+            root, fake_bin, "danger-pass-fifo-swap", "success",
+            extra_args=["--danger-pass", "--context", str(swap_target)],
+            extra_env={"FAKE_FIFO_SWAP_PATH": str(swap_target)},
+            stderr_box=swap_stderr,
+        )
+        assert "UNREADABLE" in swap_save and "(MISMATCH)" in swap_save
+        assert "WARNING: Danger-pass context file(s) changed" in swap_stderr[0]
+        swap_manifest = json.loads((root / "danger-pass-fifo-swap.progress.md.protocol.json").read_text())
+        assert swap_manifest["context_hash_status"] == "mismatched"
+        assert swap_manifest["context_hashes_after"][0]["sha256"] is None
+
+        # Aborted Danger Pass run records context_hash_status == "unchecked".
+        abort_prog, _, abort_save = run_case(
+            root, fake_bin, "danger-pass-abort-unchecked", "success", expected_code=1,
+            extra_args=["--danger-pass", "--context", str(ctx_doc)],
+            extra_env={"FAKE_CODEX_MODE": "malformed"},
+        )
+        abort_manifest = json.loads((root / "danger-pass-abort-unchecked.progress.md.protocol.json").read_text())
+        assert abort_manifest["context_hash_status"] == "unchecked"
+        assert "context_hash_status: unchecked" in abort_prog
+        assert "(status: unchecked)" in abort_save
+
+        # --danger-pass WITHOUT --context must omit SHA-256 hash citation prompts.
+        noc_log = root / "danger-no-context-claude.jsonl"
+        run_case(
+            root, fake_bin, "danger-pass-no-context", "synthesis_success", synthesize=True,
+            extra_args=["--danger-pass", "--cold-reader-provider", "claude"],
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(noc_log)},
+        )
+        noc_calls = [json.loads(l) for l in noc_log.read_text().splitlines() if l]
+        assert noc_calls and all(not c["sees_hash_prompt"] and not c["sees_target_hash"] for c in noc_calls)
 
         # 3. --cold-reader (explicit 3rd provider Gemini on a claude,codex debate):
         #    isolated fresh session, separate private journal, receives context +
@@ -1793,12 +2024,15 @@ def main():
         assert cr_calls[0]["sees_peer_text"] is False
         assert cr_calls[0]["sees_participant_journal_name"] is False
         assert cr_calls[0]["sees_neutral_journal_fence"] is True
+        assert cr_calls[0]["sees_native_store_fence"] is True
         cr_journal = Path(str(cr_progress) + ".cold-reader-stream.jsonl")
         assert cr_journal.exists() and stat.S_IMODE(cr_journal.stat().st_mode) == 0o600
         cr_manifest = json.loads(Path(str(cr_progress) + ".protocol.json").read_text(encoding="utf-8"))
         assert cr_manifest["cold_reader"] == "Gemini"
         assert "withholds debate transcript" in cr_manifest["cold_reader_isolation"]
         assert "not an OS filesystem sandbox" in cr_manifest["cold_reader_isolation"]
+        assert "Cold reader (Gemini): gemini-4-neon-xhigh" in cr_save_text
+        assert "cold reader (Gemini):" in cr_save_text and "synthesis (Claude):" in cr_save_text
         assert "## Cold reader audit (Gemini, verdict: DISAGREE" in cr_save_text
 
         # 4. --cold-reader auto (defaults to non-synthesizer Codex on claude,codex)
@@ -1858,6 +2092,407 @@ def main():
         )
         assert not cr_skip_agy_log.exists()
         assert "Cold reader skipped" in cr_skip_prog_text
+
+        # ------------------------------------------------------------------
+        # Audit repair regressions: B3, B2, B1, F3, F5, F6
+        # ------------------------------------------------------------------
+        def write_hermetic_bin(directory, names=("claude", "codex", "agy")):
+            directory.mkdir(exist_ok=True)
+            sources = {"claude": FAKE_CLAUDE, "codex": FAKE_CODEX, "agy": FAKE_AGY}
+            for name in names:
+                body = textwrap.dedent(sources[name]).replace(
+                    "#!/usr/bin/env python3", f"#!{sys.executable}", 1
+                )
+                write_executable(directory / name, body)
+
+        # B3: symlink parent with '..' canonicalizes once against OS parent lookup,
+        # refuses existing target without --overwrite, writes exact canonical path
+        # with 0600 on --overwrite, derives all artifacts in canonical parent,
+        # fences canonical paths, and rejects invalid basenames.
+        b3_root = root / "b3"
+        (b3_root / "a" / "b").mkdir(parents=True)
+        os.symlink(b3_root / "a" / "b", b3_root / "link")
+        existing_target = b3_root / "a" / "p.md"
+        existing_target.write_text("preserve original\n", encoding="utf-8")
+        existing_target.chmod(0o644)
+        decoy_target = b3_root / "p.md"
+        b3_refused = subprocess.run(
+            [str(RUNNER), "--quiet", "--max-rounds", "1", "--no-synthesize",
+             "--save", "link/../p.md", "b3 refuse"],
+            env=offline_env, cwd=b3_root, capture_output=True, text=True, timeout=30,
+        )
+        assert b3_refused.returncode == 2, b3_refused.stderr
+        assert existing_target.read_text(encoding="utf-8") == "preserve original\n"
+        assert stat.S_IMODE(existing_target.stat().st_mode) == 0o644
+        assert not decoy_target.exists()
+        assert not (b3_root / "a" / "p.md.progress.md").exists()
+
+        b3_claude_log = root / "b3-claude.jsonl"
+        b3_over = subprocess.run(
+            [str(RUNNER), "--quiet", "--max-rounds", "1", "--overwrite",
+             "--blind-pins", "--cold-reader-provider", "gemini",
+             "--save", "link/../p.md", "b3 overwrite"],
+            env={**offline_env, "FAKE_CLAUDE_MODE": "synthesis_success",
+                 "FAKE_CLAUDE_CALL_LOG": str(b3_claude_log),
+                 "FAKE_CLAUDE_LOG_PROMPT": "1"},
+            cwd=b3_root, capture_output=True, text=True, timeout=30,
+        )
+        assert b3_over.returncode == 0, b3_over.stderr
+        assert not decoy_target.exists()
+        assert "CONSENSUS REACHED" in existing_target.read_text(encoding="utf-8")
+        assert stat.S_IMODE(existing_target.stat().st_mode) == 0o600
+        canon_a = existing_target.parent.resolve()
+        for derived in (
+            "p.md", "p.md.progress.md", "p.md.progress.md.protocol.json",
+            "p.md.progress.md.pins.json", "p.md.progress.md.claude-stream.jsonl",
+            "p.md.progress.md.codex-stream.jsonl", "p.md.progress.md.cold-reader-stream.jsonl",
+        ):
+            dpath = canon_a / derived
+            assert dpath.exists(), f"missing canonical derived artifact: {dpath}"
+            assert stat.S_IMODE(dpath.stat().st_mode) == 0o600
+        b3_pin_prompt = json.loads(b3_claude_log.read_text().splitlines()[0])["prompt"]
+        assert str(canon_a / "p.md") in b3_pin_prompt
+        assert str(canon_a / "p.md.progress.md.cold-reader-stream.jsonl") in b3_pin_prompt
+        assert "link/../p.md" not in b3_pin_prompt
+
+        for bad_save in ("", "a/", "link/..", "link/."):
+            bad_p = subprocess.run(
+                [str(RUNNER), "--save", bad_save, "b3 invalid"],
+                env=offline_env, cwd=b3_root, capture_output=True, text=True, timeout=15,
+            )
+            assert bad_p.returncode == 2, (bad_save, bad_p.returncode, bad_p.stderr)
+
+        # B2: oversized Gemini prompts rejected BEFORE spawn or artifact creation
+        # (preflight for participant/synthesizer/cold reader) and BEFORE runtime
+        # peer-turn / synthesis / cold-reader spawns without bogus recovery.
+        b2_pre_log = root / "b2-preflight-agy.jsonl"
+        for label, extra in (
+            ("participant", ["--participants", "claude,gemini"]),
+            ("synthesizer", ["--participants", "codex,gemini", "--synthesizer", "gemini"]),
+            ("cold-reader", ["--participants", "claude,codex", "--cold-reader-provider", "gemini"]),
+        ):
+            pre_save = root / f"b2-pre-{label}.md"
+            pre_proc = subprocess.run(
+                [str(RUNNER), "--quiet", "--save", str(pre_save),
+                 "--context", str(large_context), *extra, f"b2 {label}"],
+                env={**offline_env, "FAKE_AGY_CALL_LOG": str(b2_pre_log)},
+                capture_output=True, text=True, timeout=15,
+            )
+            assert pre_proc.returncode == 2, (label, pre_proc.returncode, pre_proc.stderr)
+            assert "192000" in pre_proc.stderr and "--gemini-prompt-max-bytes" in pre_proc.stderr
+            assert not pre_save.exists()
+            assert not Path(str(pre_save) + ".progress.md").exists()
+        assert not b2_pre_log.exists(), "preflight oversized Gemini check must spawn zero agy calls"
+
+        # Runtime peer-turn overflow for Gemini: Claude's large turn pushes
+        # Gemini's prompt over the configured ceiling -> zero agy spawns, zero recovery.
+        b2_peer_agy_log = root / "b2-peer-agy.jsonl"
+        b2_peer_prog, _, b2_peer_save = run_case(
+            root, fake_bin, "b2-runtime-peer-overflow", "success", expected_code=1,
+            extra_args=["--participants", "claude,gemini", "--gemini-prompt-max-bytes", "18000"],
+            extra_env={"FAKE_PEER_BIG_BYTES": "25000", "FAKE_AGY_CALL_LOG": str(b2_peer_agy_log),
+                       "FAKE_AGY_TRUNCATE_BYTES": "192000"},
+        )
+        assert not b2_peer_agy_log.exists(), "oversized peer prompt must reject BEFORE spawning agy"
+        assert "Gemini prompt rejected before spawn" in b2_peer_prog
+        assert "Gemini invalid report" not in b2_peer_prog
+        assert "ABORTED" in b2_peer_save
+
+        # Runtime Gemini synthesis overflow: research succeeds, synthesis rejected
+        # before spawn -> fallback to agreed turns, cold reader SKIPPED.
+        b2_synth_agy_log = root / "b2-synth-agy.jsonl"
+        b2_synth_prog, _, b2_synth_save = run_case(
+            root, fake_bin, "b2-runtime-synth-overflow", "success", synthesize=True,
+            extra_args=["--participants", "gemini,claude", "--synthesizer", "gemini",
+                        "--cold-reader-provider", "codex", "--gemini-prompt-max-bytes", "18000"],
+            extra_env={"FAKE_PEER_BIG_BYTES": "25000", "FAKE_AGY_CALL_LOG": str(b2_synth_agy_log)},
+        )
+        b2_synth_calls = [json.loads(l) for l in b2_synth_agy_log.read_text().splitlines() if l]
+        assert len(b2_synth_calls) == 1 and not b2_synth_calls[0]["synthesis"], b2_synth_calls
+        assert "synthesis recovery skipped; durable agreed turns used" in b2_synth_prog
+        assert "Codex cold-reader skipped" in b2_synth_prog
+        assert "Claude (agreed):" in b2_synth_save and "Gemini (agreed):" in b2_synth_save
+        assert "## Cold reader audit (Codex, verdict: SKIPPED" in b2_synth_save
+
+        # Runtime Gemini cold-reader overflow: agreed synthesis retained,
+        # cold-reader rejected before spawn -> zero agy calls, verdict FAILED.
+        b2_cold_agy_log = root / "b2-cold-agy.jsonl"
+        b2_cold_prog, _, b2_cold_save = run_case(
+            root, fake_bin, "b2-runtime-cold-overflow", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,codex", "--cold-reader-provider", "gemini",
+                        "--gemini-prompt-max-bytes", "14000"],
+            extra_env={"FAKE_SYNTH_BIG_BYTES": "16000", "FAKE_AGY_CALL_LOG": str(b2_cold_agy_log)},
+        )
+        assert not b2_cold_agy_log.exists(), "oversized cold-reader prompt must reject BEFORE spawn"
+        assert "Mock synthesis success." in b2_cold_save
+        assert "## Cold reader audit (Gemini, verdict: FAILED" in b2_cold_save
+        assert "Run completed" in b2_cold_prog
+
+        # B1: CLI preflight checks active + cold-reader binaries before reserving
+        # artifacts; offline metadata paths work with empty PATH.
+        bin_no_agy = root / "bin-no-agy"
+        write_hermetic_bin(bin_no_agy, names=("claude", "codex"))
+        no_agy_env = dict(os.environ, PATH=str(bin_no_agy))
+        for label, extra in (
+            ("participant", ["--participants", "claude,gemini"]),
+            ("cold-reader", ["--participants", "claude,codex", "--cold-reader-provider", "gemini"]),
+        ):
+            missing_save = root / f"b1-missing-{label}.md"
+            miss_proc = subprocess.run(
+                [sys.executable, str(RUNNER), "--save", str(missing_save), *extra, f"b1 {label}"],
+                env=no_agy_env, capture_output=True, text=True, timeout=15,
+            )
+            assert miss_proc.returncode == 2 and "agy" in miss_proc.stderr
+            assert not missing_save.exists()
+            assert not Path(str(missing_save) + ".progress.md").exists()
+        empty_path_env = dict(os.environ, PATH="")
+        for meta_flag in ("--resolve-models", "--list-providers"):
+            meta_proc = subprocess.run(
+                [sys.executable, str(RUNNER), meta_flag], env=empty_path_env,
+                capture_output=True, text=True, timeout=15,
+            )
+            assert meta_proc.returncode == 0, (meta_flag, meta_proc.stderr)
+
+        # B1 post-preflight spawn failure on Gemini cold reader: agreed synthesis
+        # retained, verdict FAILED, Danger Pass hash recheck matched, Run completed.
+        b1_bin_1 = root / "b1-bin-gem-cold"
+        write_hermetic_bin(b1_bin_1)
+        b1_env_1 = {
+            "PATH": str(b1_bin_1),
+            "FAKE_DELETE_BIN_ON_SYNTH": str(b1_bin_1 / "agy"),
+        }
+        b1_prog_1, _, b1_save_1 = run_case(
+            root, b1_bin_1, "b1-cold-spawn-gem", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,codex", "--danger-pass",
+                        "--context", str(ctx_doc), "--cold-reader-provider", "gemini"],
+            extra_env=b1_env_1,
+        )
+        assert "Mock synthesis success." in b1_save_1
+        assert "## Cold reader audit (Gemini, verdict: FAILED" in b1_save_1
+        assert "Start-vs-end SHA-256 equality verified" in b1_save_1
+        assert "Run completed" in b1_prog_1
+        assert json.loads((root / "b1-cold-spawn-gem.progress.md.protocol.json").read_text())["context_hash_status"] == "matched"
+
+        # B1 post-preflight spawn failure on Claude cold reader: Claude is NOT
+        # marked started, so ZERO bogus --resume recovery calls are attempted.
+        b1_bin_2 = root / "b1-bin-claude-cold"
+        write_hermetic_bin(b1_bin_2)
+        b1_claude_log = root / "b1-claude-cold.jsonl"
+        b1_prog_2, _, b1_save_2 = run_case(
+            root, b1_bin_2, "b1-cold-spawn-claude", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,codex", "--danger-pass",
+                        "--context", str(ctx_doc), "--cold-reader-provider", "claude"],
+            extra_env={"PATH": str(b1_bin_2),
+                       "FAKE_CLAUDE_CALL_LOG": str(b1_claude_log),
+                       "FAKE_DELETE_BIN_ON_SYNTH": str(b1_bin_2 / "claude")},
+        )
+        b1_claude_calls = [json.loads(l) for l in b1_claude_log.read_text().splitlines() if l]
+        assert not any(c["cold_reader"] for c in b1_claude_calls)
+        assert "established no resumable cold-reader session" in b1_prog_2
+        assert "Mock synthesis success." in b1_save_2
+        assert "## Cold reader audit (Claude, verdict: FAILED" in b1_save_2
+        assert "Run completed" in b1_prog_2
+
+        # B1 post-preflight missing binary on cold-reader RECOVERY attempt.
+        b1_bin_3 = root / "b1-bin-cold-rec"
+        write_hermetic_bin(b1_bin_3)
+        b1_prog_3, _, b1_save_3 = run_case(
+            root, b1_bin_3, "b1-cold-recovery-missing-bin", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,codex", "--danger-pass",
+                        "--context", str(ctx_doc), "--cold-reader-provider", "gemini"],
+            extra_env={"PATH": str(b1_bin_3),
+                       "FAKE_DELETE_AGY_ON_COLD_FIRST": str(b1_bin_3 / "agy")},
+        )
+        assert "Mock synthesis success." in b1_save_3
+        assert "## Cold reader audit (Gemini, verdict: FAILED" in b1_save_3
+        assert "Start-vs-end SHA-256 equality verified" in b1_save_3
+        assert "Run completed" in b1_prog_3
+
+        # B1 post-preflight cold-reader journal OSError (directory replaces journal).
+        b1_journal_agy_log = root / "b1-journal-agy.jsonl"
+        b1_broken_journal = root / "b1-cold-journal-fail.progress.md.cold-reader-stream.jsonl"
+        b1_prog_4, _, b1_save_4 = run_case(
+            root, fake_bin, "b1-cold-journal-fail", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,codex", "--danger-pass",
+                        "--context", str(ctx_doc), "--cold-reader-provider", "gemini"],
+            extra_env={"FAKE_BREAK_COLD_JOURNAL": str(b1_broken_journal),
+                       "FAKE_AGY_CALL_LOG": str(b1_journal_agy_log)},
+        )
+        assert not b1_journal_agy_log.exists(), "journal OSError must happen before spawning agy"
+        assert "Mock synthesis success." in b1_save_4
+        assert "## Cold reader audit (Gemini, verdict: FAILED" in b1_save_4
+        assert "Start-vs-end SHA-256 equality verified" in b1_save_4
+        assert "Run completed" in b1_prog_4
+
+        # B1 interruption during cold reader preserves agreed synthesis, records
+        # context_hash_status == "unchecked", and reaps agy + child PIDs.
+        cr_int_save = root / "b1-cold-interrupted.md"
+        cr_int_prog = root / "b1-cold-interrupted.progress.md"
+        cr_int_pid = root / "b1-cold-int.pid"
+        cr_int_child = root / "b1-cold-int-child.pid"
+        cr_int_proc = subprocess.Popen(
+            [str(RUNNER), "--quiet", "--max-rounds", "1", "--danger-pass",
+             "--context", str(ctx_doc), "--participants", "claude,codex",
+             "--cold-reader-provider", "gemini",
+             "--save", str(cr_int_save), "--progress", str(cr_int_prog),
+             "cold reader interrupt"],
+            env={**offline_env, "FAKE_CLAUDE_MODE": "synthesis_success",
+                 "FAKE_AGY_MODE": "cold_reader_interrupt",
+                 "FAKE_AGY_PID_FILE": str(cr_int_pid),
+                 "FAKE_CHILD_PID_FILE": str(cr_int_child)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(120):
+            if ((cr_int_pid.exists() and cr_int_child.exists())
+                    or cr_int_proc.poll() is not None):
+                break
+            time.sleep(0.05)
+        assert cr_int_pid.exists() and cr_int_child.exists(), "cold reader never entered interrupt loop"
+        cr_pid_val = int(cr_int_pid.read_text(encoding="utf-8"))
+        cr_child_val = int(cr_int_child.read_text(encoding="utf-8"))
+        cr_int_proc.terminate()
+        _, cr_int_err = cr_int_proc.communicate(timeout=10)
+        assert cr_int_proc.returncode == 130, cr_int_err
+        cr_int_text = cr_int_save.read_text(encoding="utf-8")
+        assert "INTERRUPTED DURING COLD READER" in cr_int_text
+        assert "Mock synthesis success." in cr_int_text
+        assert "(status: unchecked)" in cr_int_text
+        assert json.loads(Path(str(cr_int_prog) + ".protocol.json").read_text())["context_hash_status"] == "unchecked"
+        assert "context_hash_status: unchecked" in cr_int_prog.read_text(encoding="utf-8")
+        assert_process_gone(cr_pid_val)
+        assert_process_gone(cr_child_val)
+
+        # F3: oversized synthesis dissent classified BEFORE compression for both
+        # Claude and Codex; never sends COMPRESSION ONLY or Keep VERDICT: DISAGREE.
+        f3_claude_log = root / "f3-claude-synth-dissent.jsonl"
+        f3_c_prog, _, f3_c_save = run_case(
+            root, fake_bin, "f3-claude-oversize-dissent", "synthesis_oversize_dissent",
+            synthesize=True, extra_env={"FAKE_CLAUDE_CALL_LOG": str(f3_claude_log)},
+        )
+        f3_c_synth = [json.loads(l) for l in f3_claude_log.read_text().splitlines() if json.loads(l)["synthesis"]]
+        assert len(f3_c_synth) == 2
+        assert not f3_c_synth[1]["compression"] and not f3_c_synth[1]["keep_disagree"]
+        assert "Mock synthesis recovered from oversize dissent." in f3_c_save
+        assert "Claude synthesis recovered" in f3_c_prog
+
+        f3_codex_log = root / "f3-codex-synth-dissent.jsonl"
+        f3_x_prog, _, f3_x_save = run_case(
+            root, fake_bin, "f3-codex-oversize-dissent", "success", synthesize=True,
+            extra_args=["--participants", "codex,gemini", "--synthesizer", "codex"],
+            extra_env={"FAKE_CODEX_MODE": "synthesis_oversize_dissent",
+                       "FAKE_CODEX_CALL_LOG": str(f3_codex_log)},
+        )
+        f3_x_synth = [json.loads(l) for l in f3_codex_log.read_text().splitlines() if json.loads(l)["synthesis"]]
+        assert len(f3_x_synth) == 2
+        assert not f3_x_synth[1]["compression"] and not f3_x_synth[1]["keep_disagree"]
+        assert "Mock Codex synthesis recovered from oversize dissent." in f3_x_save
+        assert "Codex synthesis recovered" in f3_x_prog
+
+        # F5: Phase-0 fence includes cold-reader journal + native stores;
+        # artifacts placed inside an audited git repo trigger a stderr/progress
+        # warning, while artifacts placed in a sibling directory do not.
+        f5_claude_log = root / "f5-claude.jsonl"
+        f5_agy_log = root / "f5-agy.jsonl"
+        f5_codex_log = root / "f5-codex.jsonl"
+        run_case(
+            root, fake_bin, "f5-fences", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "claude,gemini", "--blind-pins",
+                        "--cold-reader-provider", "codex"],
+            extra_env={"FAKE_CLAUDE_CALL_LOG": str(f5_claude_log),
+                       "FAKE_AGY_CALL_LOG": str(f5_agy_log),
+                       "FAKE_CODEX_CALL_LOG": str(f5_codex_log)},
+        )
+        f5_c0 = json.loads(f5_claude_log.read_text().splitlines()[0])
+        f5_g0 = json.loads(f5_agy_log.read_text().splitlines()[0])
+        f5_x0 = json.loads(f5_codex_log.read_text().splitlines()[0])
+        assert f5_c0["sees_cold_journal_in_fence"] and f5_c0["sees_native_store_fence"]
+        assert f5_g0["sees_cold_journal_in_fence"] and f5_g0["sees_native_store_fence"]
+        assert f5_x0["cold_reader"] and f5_x0["sees_native_store_fence"]
+        assert not f5_x0["sees_participant_journal_name"]
+
+        f5_repo = root / "f5-repo"
+        (f5_repo / ".git").mkdir(parents=True)
+        f5_doc = f5_repo / "spec.txt"
+        f5_doc.write_text("Spec under audit.\n", encoding="utf-8")
+        f5_outside = root / "f5-outside"
+        f5_outside.mkdir()
+        in_repo_stderr = []
+        in_repo_prog, _, _ = run_case(
+            f5_repo, fake_bin, "inside-repo", "success",
+            extra_args=["--context", str(f5_doc)],
+            stderr_box=in_repo_stderr, cwd=f5_repo,
+        )
+        assert "inside the audited workspace or context directory" in in_repo_stderr[0]
+        assert "inside the audited workspace or context directory" in in_repo_prog
+        out_repo_stderr = []
+        out_repo_prog, _, _ = run_case(
+            f5_outside, fake_bin, "outside-repo", "success",
+            extra_args=["--context", str(f5_doc)],
+            stderr_box=out_repo_stderr, cwd=f5_repo,
+        )
+        assert "inside the audited workspace or context directory" not in out_repo_stderr[0]
+        assert "inside the audited workspace or context directory" not in out_repo_prog
+
+        # F6: Phase-0 cancellation after Claude files a pin keeps the filed pin
+        # with revealed=False and valid sha256/body_sha256.
+        p0_save = root / "f6-phase0-cancel.md"
+        p0_prog = root / "f6-phase0-cancel.progress.md"
+        p0_ready = root / "f6-codex-pin.ready"
+        p0_proc = subprocess.Popen(
+            [str(RUNNER), "--quiet", "--max-rounds", "1", "--no-synthesize",
+             "--blind-pins", "--save", str(p0_save), "--progress", str(p0_prog),
+             "phase 0 cancel"],
+            env={**offline_env, "FAKE_CLAUDE_MODE": "success",
+                 "FAKE_CODEX_WAIT_ON_PIN": "1", "FAKE_CODEX_READY_FILE": str(p0_ready)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(120):
+            if p0_ready.exists() or p0_proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert p0_ready.exists(), "Codex never entered Phase-0 wait"
+        p0_proc.terminate()
+        _, p0_err = p0_proc.communicate(timeout=10)
+        assert p0_proc.returncode == 130, p0_err
+        p0_pins = json.loads(Path(str(p0_prog) + ".pins.json").read_text(encoding="utf-8"))
+        assert p0_pins["revealed"] is False
+        assert len(p0_pins["blind_pins"]) == 1
+        assert p0_pins["blind_pins"][0]["participant"] == "Claude"
+        assert p0_pins["blind_pins"][0]["sha256"] == hashlib.sha256(
+            p0_pins["blind_pins"][0]["text"].encode("utf-8")).hexdigest()
+        assert p0_pins["blind_pins"][0]["body_sha256"] == hashlib.sha256(
+            symbols["report_body"](p0_pins["blind_pins"][0]["text"]).encode("utf-8")).hexdigest()
+        assert "INTERRUPTED" in p0_save.read_text(encoding="utf-8")
+
+        # F6: Gemini interrupt mode reaps both agy and its descendant PID.
+        gint_save = root / "f6-gemini-interrupt.md"
+        gint_prog = root / "f6-gemini-interrupt.progress.md"
+        gint_pid = root / "f6-gemini-model.pid"
+        gint_child = root / "f6-gemini-child.pid"
+        gint_proc = subprocess.Popen(
+            [str(RUNNER), "--participants", "claude,gemini", "--first", "gemini",
+             "--quiet", "--max-rounds", "1", "--no-synthesize",
+             "--save", str(gint_save), "--progress", str(gint_prog),
+             "gemini interrupt cleanup"],
+            env={**offline_env, "FAKE_AGY_MODE": "interrupt",
+                 "FAKE_AGY_PID_FILE": str(gint_pid),
+                 "FAKE_CHILD_PID_FILE": str(gint_child)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(120):
+            if ((gint_pid.exists() and gint_child.exists())
+                    or gint_proc.poll() is not None):
+                break
+            time.sleep(0.05)
+        assert gint_pid.exists() and gint_child.exists(), "fake agy never started child"
+        g_pid_val = int(gint_pid.read_text(encoding="utf-8"))
+        g_child_val = int(gint_child.read_text(encoding="utf-8"))
+        gint_proc.terminate()
+        _, gint_err = gint_proc.communicate(timeout=10)
+        assert gint_proc.returncode == 130, gint_err
+        assert "INTERRUPTED" in gint_save.read_text(encoding="utf-8")
+        assert_process_gone(g_pid_val)
+        assert_process_gone(g_child_val)
 
     for helper in ("test_hardening.py", "test_lifecycle.py"):
         subprocess.run([sys.executable, str(Path(__file__).with_name(helper)), "-q"], check=True)

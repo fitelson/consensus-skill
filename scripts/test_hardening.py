@@ -251,9 +251,9 @@ class AtomicWriteTests(RunnerCase):
         self.assertEqual(len(temporaries), len(payloads))
         self.assertEqual(len(set(temporaries)), len(payloads))
         self.assertEqual({source for source, _ in replacements}, set(temporaries))
-        self.assertEqual({target for _, target in replacements}, {destination})
+        self.assertEqual({target for _, target in replacements}, {destination.resolve()})
         for temporary in temporaries:
-            self.assertEqual(temporary.parent, self.root)
+            self.assertEqual(temporary.parent, self.root.resolve())
             self.assertFalse(temporary.exists(), "successful replacement left its temporary")
         for observed in observations:
             self.assertIn(observed, payloads, "reader observed a torn or mixed report")
@@ -477,8 +477,10 @@ class ArtifactReservationTests(RunnerCase):
         attempts = []
 
         # Fail the second exclusive reservation so the first must survive.
+        canonical_new = {p.resolve() for p in new_paths}
+
         def raced_open(path, flags, *args, **kwargs):
-            if flags & os.O_EXCL and Path(path) in new_paths:
+            if flags & os.O_EXCL and Path(path).resolve() in canonical_new:
                 attempts.append(Path(path))
                 if len(attempts) == 2:
                     descriptor = real_open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
@@ -1503,12 +1505,14 @@ class SymmetricProtocolTests(RunnerCase):
             self.assertIn(field + ":", recovery)
 
     def test_synthesis_prompts_show_the_literal_checkpoint_block(self):
-        for name, recovery in (("SYNTH", False), ("SYNTH_RECOVERY", True)):
-            with self.subTest(prompt=name):
-                prompt = getattr(self.runner, name).format(
-                    question="Q?", transcript="TRANSCRIPT-BODY", context="",
-                    report_max_tokens=40000, tools=self.runner.SYNTH_TOOLS[recovery],
-                    long_material=self.runner.SYNTH_LONG_MATERIAL[recovery])
+        build_synth = self.helper("build_synthesis_prompt")
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                prompt = build_synth(
+                    "Q?", transcript="TRANSCRIPT-BODY", context="CTX-BODY",
+                    recovery=recovery, danger_pass=True, cold_reader=True,
+                    has_context=False,
+                )
                 self.assertIn("\nCHECKPOINT\n", prompt)
                 self.assertIn("\nEND CHECKPOINT\n", prompt)
                 for field in FIELDS:
@@ -1519,6 +1523,13 @@ class SymmetricProtocolTests(RunnerCase):
                 self.assertEqual("in a project file" in prompt, not recovery)
                 self.assertEqual("do not create new files" in prompt, recovery)
                 self.assertEqual("invoke no tools" in prompt, recovery)
+                self.assertNotIn("SHA-256", prompt)
+                if not recovery:
+                    self.assertLess(prompt.index("QUESTION:\nQ?"), prompt.index("DEBATE TRANSCRIPT:"))
+                    self.assertLess(prompt.index("FINAL AGREED ANSWER:"), prompt.index("DEBATE TRANSCRIPT:"))
+                    self.assertLess(prompt.index("DEBATE TRANSCRIPT:"), prompt.index("CTX-BODY"))
+                    self.assertIn(self.runner.UNTRUSTED_CONTEXT_BEGIN, prompt)
+                    self.assertIn(self.runner.UNTRUSTED_CONTEXT_END, prompt)
 
     def test_missing_checkpoint_cannot_converge_for_either_participant(self):
         for missing in ("Claude", "Codex"):
@@ -1543,6 +1554,8 @@ class SymmetricProtocolTests(RunnerCase):
                         "--progress", str(progress), "offline fixture"]
                 with ExitStack() as stack:
                     stack.enter_context(mock.patch.object(sys, "argv", argv))
+                    stack.enter_context(mock.patch.object(self.runner.shutil, "which",
+                                                         side_effect=lambda name: f"/fake/{name}"))
                     stack.enter_context(mock.patch.object(self.runner, "resolve_models",
                                                          return_value=selection))
                     stack.enter_context(mock.patch.object(self.runner, "run_claude",
@@ -1842,7 +1855,7 @@ class GeminiStreamTests(RunnerCase):
         ):
             observer("stdout", json.dumps(event) + "\n")
         self.assertEqual(session["id"], cid)
-        self.assertGreaterEqual(len(seen), 1)
+        self.assertEqual(len(seen), 1)
         self.assertEqual(self.helper("gemini_answer")(observer.collected_stdout()), body)
 
     def test_subagent_info_steps_are_ignored_for_checkpoints_and_reports(self):
@@ -2007,6 +2020,668 @@ class MultiParticipantAndPromptingTests(RunnerCase):
         self.assertNotIn("C1", resumed)
         self.assertIn("X1", resumed)
         self.assertIn("G1", resumed)
+
+
+class AuditRepairHardeningTests(RunnerCase):
+    def test_context_limit_applies_before_launch_and_on_recheck(self):
+        path = self.root / "limit.txt"
+        path.write_bytes(b"abcd")
+        for method in ("read_context_file", "hash_regular_file"):
+            with self.subTest(method=method):
+                self.helper(method)(path, max_bytes=4)
+                with self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+                    self.helper(method)(path, max_bytes=3)
+
+    def test_final_transcript_write_failure_is_reported_and_progress_survives(self):
+        save, progress = self.root / "out.md", self.root / "progress.md"
+        argv = [str(RUNNER), "--participants", "claude,codex", "--no-synthesize",
+                "--save", str(save), "--progress", str(progress), "offline fixture"]
+        real_write = self.runner.atomic_write
+        def fail_at_publication(path, content, **kwargs):
+            if "## Outcome\nCONSENSUS REACHED" in content:
+                raise OSError("test write failure")
+            return real_write(path, content, **kwargs)
+        errors = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            stack.enter_context(mock.patch.object(self.runner, "install_shutdown_handlers"))
+            stack.enter_context(mock.patch.object(self.runner.shutil, "which", return_value="/fake"))
+            stack.enter_context(mock.patch.object(self.runner, "run_claude", return_value=("", report())))
+            stack.enter_context(mock.patch.object(self.runner, "run_codex", return_value=report()))
+            stack.enter_context(mock.patch.object(self.runner, "atomic_write", side_effect=fail_at_publication))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(errors))
+            self.assertEqual(self.runner.main(), 1)
+        self.assertIn("test write failure", errors.getvalue())
+        self.assertIn("Final transcript publication failed", progress.read_text())
+        self.assertIn(ANSWER, save.read_text())
+
+    def test_live_outputs_remain_locked_across_atomic_publication(self):
+        reserve = self.helper("reserve_artifacts")
+        publish = self.helper("atomic_write")
+        locks = self.helper("artifact_locks")
+        save, log, other = (self.root / name for name in ("out.md", "log.md", "other.md"))
+        other.write_text("earlier report", encoding="utf-8")
+        with locks() as active:
+            reserve((save, log), locks=active)
+            for version in ("first", "final"):
+                publish(save, version, locks=active)
+                for shared in (log, save):
+                    with locks() as second, self.assertRaisesRegex(ValueError, "already in use"):
+                        reserve((other, shared), overwrite=True, locks=second)
+                self.assertEqual(save.read_text(), version)
+                self.assertEqual(other.read_text(), "earlier report")
+        with locks() as subsequent:
+            reserve((save, log), overwrite=True, locks=subsequent)
+            self.assertEqual(save.read_text(), "")
+
+    """Offline hardening regressions covering B3, B2, B1, F1, F3, F4, F5, and Minor fixes."""
+
+    # --- B3: Canonicalization, symlink-parent .., temp cleanup, explicit 0600 ---
+    def test_canonicalize_artifact_path_resolves_symlink_parent_before_dotdot_and_rejects_bad_basenames(self):
+        canon = self.helper("canonicalize_artifact_path")
+        target_dir = self.root / "a" / "b"
+        target_dir.mkdir(parents=True)
+        link = self.root / "link"
+        link.symlink_to(target_dir)
+        # link/../p.md resolves link -> a/b, then .. -> a, so target is a/p.md (NOT root/p.md).
+        resolved = canon(str(link) + "/../p.md")
+        self.assertEqual(resolved, os.path.join(os.path.realpath(self.root / "a"), "p.md"))
+        # Leaf symlinks must NOT be followed by canonicalize_artifact_path.
+        victim = self.root / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        leaf_link = self.root / "a" / "leaf.md"
+        leaf_link.symlink_to(victim)
+        leaf_resolved = canon(str(link) + "/../leaf.md")
+        self.assertEqual(leaf_resolved, os.path.join(os.path.realpath(self.root / "a"), "leaf.md"))
+        self.assertTrue(os.path.islink(leaf_resolved))
+        for bad in ("", ".", "..", "/", str(self.root) + "/", str(link) + "/..",
+                    str(link) + "/.", str(self.root / "bad\x00name.md")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                canon(bad)
+
+    def test_reserve_artifacts_symlink_parent_dotdot_refuses_preexisting_without_decoy(self):
+        target_dir = self.root / "a" / "b"
+        target_dir.mkdir(parents=True)
+        link = self.root / "link"
+        link.symlink_to(target_dir)
+        preexisting = self.root / "a" / "p.md"
+        preexisting.write_text("unrelated preexisting file\n", encoding="utf-8")
+        preexisting.chmod(0o644)
+        decoy = self.root / "p.md"
+        raw_path = str(link) + "/../p.md"
+        with self.assertRaises(ValueError):
+            self.helper("reserve_artifacts")((raw_path,), overwrite=False)
+        self.assertEqual(preexisting.read_text(encoding="utf-8"), "unrelated preexisting file\n")
+        self.assertEqual(stat.S_IMODE(preexisting.stat().st_mode), 0o644)
+        self.assertFalse(decoy.exists())
+        # With --overwrite, clears the real a/p.md inode and narrows to 0600 without creating ./p.md.
+        before_ino = preexisting.stat().st_ino
+        reserved = self.helper("reserve_artifacts")((raw_path,), overwrite=True)
+        self.assertEqual(reserved, [os.path.join(os.path.realpath(self.root / "a"), "p.md")])
+        self.assertFalse(decoy.exists())
+        self.assertEqual(preexisting.stat().st_ino, before_ino)
+        self.assertEqual(preexisting.read_bytes(), b"")
+        self.assertEqual(stat.S_IMODE(preexisting.stat().st_mode), 0o600)
+
+    def test_atomic_write_cleans_up_temp_file_on_fsync_or_replace_failure(self):
+        dest = self.root / "out.md"
+        dest.write_text("original", encoding="utf-8")
+        for target_attr in ("fsync", "replace"):
+            with self.subTest(failing=target_attr):
+                with mock.patch.object(self.runner.os, target_attr, side_effect=OSError("injected io failure")):
+                    with self.assertRaises(OSError):
+                        self.helper("atomic_write")(dest, "replacement")
+                self.assertEqual(dest.read_text(encoding="utf-8"), "original")
+                leftovers = [p.name for p in self.root.iterdir() if p.name.startswith(".consensus-")]
+                self.assertEqual(leftovers, [], f"temp files leaked on {target_attr} failure: {leftovers}")
+
+    def test_private_open_exclusive_enforces_literal_0600_under_restrictive_umask(self):
+        dest = self.root / "private-new.jsonl"
+        previous = os.umask(0o277)
+        try:
+            with self.helper("private_open")(dest, exclusive=True) as fh:
+                fh.write("ok\n")
+        finally:
+            os.umask(previous)
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+
+    # --- B2: Gemini prompt size guard, multibyte boundary, layout & untrusted fence ---
+    def test_gemini_prompt_size_guard_exact_and_multibyte_boundaries(self):
+        check = self.helper("check_gemini_prompt_size")
+        limit = self.runner.DEFAULT_GEMINI_PROMPT_MAX_BYTES
+        self.assertLess(limit, self.runner.GEMINI_OBSERVED_TRUNCATION_BYTES)
+        self.assertEqual(self.runner.GEMINI_OBSERVED_TRUNCATION_BYTES, 192_000)
+        self.assertEqual(check("a" * limit, stage="boundary"), limit)
+        with self.assertRaises(self.runner.PromptTooLarge) as ctx:
+            check("a" * (limit + 1), stage="research")
+        msg = str(ctx.exception)
+        self.assertIn(str(limit + 1), msg)
+        self.assertIn(str(limit), msg)
+        self.assertIn("192000", msg)
+        self.assertIn("--context", msg)
+        # Multibyte UTF-8: fewer characters than limit, more UTF-8 bytes than limit.
+        with mock.patch.object(self.runner, "GEMINI_PROMPT_MAX_BYTES", 100):
+            self.assertEqual(check("λ" * 50), 100)  # 50 chars * 2 bytes = 100
+            with self.assertRaises(self.runner.PromptTooLarge):
+                check("λ" * 51)  # 51 chars < 100, but 102 UTF-8 bytes > 100
+            with self.assertRaises(self.runner.PromptTooLarge):
+                check("😀" * 26)  # 26 chars < 100, but 104 UTF-8 bytes > 100
+
+    def test_run_gemini_rejects_oversized_prompt_before_spawn_or_streaming(self):
+        with mock.patch.object(self.runner, "GEMINI_PROMPT_MAX_BYTES", 200), \
+                mock.patch.object(self.runner, "_run_streaming",
+                                  side_effect=AssertionError("must not spawn agy on oversized prompt")):
+            with self.assertRaises(self.runner.PromptTooLarge):
+                self.helper("run_gemini")("x" * 201, session={"id": None}, stage="cold_reader")
+
+    def test_all_prompt_builders_place_cues_ahead_of_fenced_untrusted_context(self):
+        ctx = "BULK-UNTRUSTED-CONTEXT-PAYLOAD"
+        p_res = self.helper("build_prompt")(
+            "Gemini", "Claude", "THE-QUESTION", [], True, context=ctx,
+            blind_pin=True, fenced_paths=("/fenced/a",),
+        )
+        self.assertLess(p_res.index("FENCED RUNNER ARTIFACTS"), p_res.index(ctx))
+        self.assertLess(p_res.index("QUESTION:\nTHE-QUESTION"), p_res.index(ctx))
+        self.assertLess(p_res.index("YOUR TASK THIS TURN:"), p_res.index(ctx))
+        self.assertLess(p_res.index("VERDICT: AGREE"), p_res.index(ctx))
+        self.assertLess(p_res.index(self.runner.UNTRUSTED_CONTEXT_BEGIN), p_res.index(ctx))
+        self.assertLess(p_res.index(ctx), p_res.index(self.runner.UNTRUSTED_CONTEXT_END))
+
+        p_syn = self.helper("build_synthesis_prompt")(
+            "THE-QUESTION", transcript="PEER-TRANSCRIPT", context=ctx,
+            danger_pass=True, cold_reader=True, has_context=True,
+        )
+        self.assertLess(p_syn.index("QUESTION:\nTHE-QUESTION"), p_syn.index("DEBATE TRANSCRIPT:"))
+        self.assertLess(p_syn.index("FINAL AGREED ANSWER:"), p_syn.index("DEBATE TRANSCRIPT:"))
+        self.assertLess(p_syn.index("DEBATE TRANSCRIPT:"), p_syn.index(self.runner.UNTRUSTED_CONTEXT_BEGIN))
+        self.assertLess(p_syn.index(self.runner.UNTRUSTED_CONTEXT_BEGIN), p_syn.index(ctx))
+        self.assertLess(p_syn.index(ctx), p_syn.index(self.runner.UNTRUSTED_CONTEXT_END))
+
+        fence = self.helper("build_fence_notice")(("/fenced/p",), heading="FENCED RUNNER ARTIFACTS:")
+        p_cold = self.helper("build_cold_reader_prompt")(
+            "THE-QUESTION", candidate="CANDIDATE-ANSWER", context=ctx,
+            fence_notice=fence, danger_pass=True, has_context=True,
+        )
+        self.assertLess(p_cold.index("QUESTION:\nTHE-QUESTION"), p_cold.index(ctx))
+        self.assertLess(p_cold.index("CANDIDATE-ANSWER"), p_cold.index(ctx))
+        self.assertLess(p_cold.index("COLD READER AUDIT:"), p_cold.index(ctx))
+        self.assertLess(p_cold.index(self.runner.UNTRUSTED_CONTEXT_BEGIN), p_cold.index(ctx))
+        self.assertLess(p_cold.index(ctx), p_cold.index(self.runner.UNTRUSTED_CONTEXT_END))
+
+    # --- B1: Claude session started ONLY after actual spawn ---
+    def test_run_claude_marks_started_only_after_actual_spawn(self):
+        # Pre-spawn FileNotFoundError (Popen fails): started MUST stay False.
+        state = {"id": "00000000-0000-4000-8000-0000000000aa", "started": False}
+        with mock.patch.object(self.runner.subprocess, "Popen", side_effect=FileNotFoundError("no claude")):
+            with self.assertRaises(FileNotFoundError):
+                self.helper("run_claude")("hello", 0, timeout=1, session_id=state["id"], session_state=state)
+        self.assertFalse(state["started"])
+        # Pre-spawn journal open OSError: started MUST stay False.
+        state2 = {"id": "00000000-0000-4000-8000-0000000000bb", "started": False}
+        with mock.patch.object(self.runner, "private_open", side_effect=OSError("ENOSPC")):
+            with self.assertRaises(OSError):
+                self.helper("run_claude")(
+                    "hello", 0, timeout=1, session_id=state2["id"],
+                    stream_journal=str(self.root / "j.jsonl"), session_state=state2,
+                )
+        self.assertFalse(state2["started"])
+        # Post-spawn TimeoutExpired (on_spawn fired): started MUST become True.
+        state3 = {"id": "00000000-0000-4000-8000-0000000000cc", "started": False}
+
+        def spawn_then_timeout(cmd, env, timeout, **kwargs):
+            kwargs["on_spawn"](mock.Mock())
+            raise self.runner.subprocess.TimeoutExpired(cmd, timeout)
+
+        with mock.patch.object(self.runner, "_run_streaming", side_effect=spawn_then_timeout):
+            with self.assertRaises(self.runner.subprocess.TimeoutExpired):
+                self.helper("run_claude")("hello", 0, timeout=1, session_id=state3["id"], session_state=state3)
+        self.assertTrue(state3["started"])
+
+    # --- F1: EOF JSON without LF, frozen terminal fallback, subagent_info={}, empty step, dedup ---
+    def test_stream_observer_finish_parses_final_json_without_trailing_lf(self):
+        # Claude final success without trailing LF
+        obs_c = self.helper("stream_observer")("Claude")
+        obs_c("stdout", json.dumps(assistant_event(report())) + "\n")
+        obs_c("stdout", json.dumps(terminal_event(result=report())))  # no trailing \n
+        obs_c.finish()
+        self.assertEqual(self.helper("claude_answer")(obs_c.collected_stdout()), ("", report()))
+
+        # Claude final error without trailing LF must NOT be lost
+        obs_ce = self.helper("stream_observer")("Claude")
+        obs_ce("stdout", json.dumps(assistant_event(report())) + "\n")
+        obs_ce("stdout", json.dumps(terminal_event(result=report())) + "\n")
+        obs_ce("stdout", json.dumps({"type": "error"}))  # no trailing \n
+        obs_ce.finish()
+        self.assertTrue(obs_ce.terminal_error)
+        with self.assertRaisesRegex(RuntimeError, "terminal failure"):
+            self.helper("claude_answer")(obs_ce.collected_stdout())
+
+        # Gemini final result without trailing LF
+        session = {"id": None}
+        obs_g = self.helper("stream_observer")("Gemini", session=session)
+        cid = "00000000-0000-4000-8000-0000000000e1"
+        obs_g("stdout", json.dumps({"event": "result", "result": {
+            "conversation_id": cid, "status": "SUCCESS", "response": report(),
+        }}))  # no trailing \n
+        obs_g.finish()
+        self.assertEqual(session["id"], cid)
+        self.assertEqual(self.helper("gemini_answer")(obs_g.collected_stdout()), report())
+
+    def test_terminal_fallback_is_frozen_against_post_terminal_messages(self):
+        agree = report(body="Agreed text.", verdict="AGREE")
+        disagree = report(body="Late disagree.", verdict="DISAGREE")
+        # Claude: AGREE -> empty result -> late DISAGREE must return AGREE (not DISAGREE).
+        claude_events = [assistant_event(agree), terminal_event(result=""), assistant_event(disagree)]
+        obs_c = self.helper("stream_observer")("Claude")
+        wire_c = "".join(json.dumps(e) + "\n" for e in claude_events)
+        obs_c("stdout", wire_c)
+        self.assertEqual(self.helper("claude_answer")(wire_c)[1], agree)
+        self.assertEqual(self.helper("claude_answer")(obs_c.collected_stdout())[1], agree)
+
+        # Claude: empty result BEFORE any assistant message -> late DISAGREE must be rejected.
+        claude_empty_first = [terminal_event(result=""), assistant_event(disagree)]
+        obs_c2 = self.helper("stream_observer")("Claude")
+        wire_c2 = "".join(json.dumps(e) + "\n" for e in claude_empty_first)
+        obs_c2("stdout", wire_c2)
+        for view in (wire_c2, obs_c2.collected_stdout()):
+            with self.assertRaisesRegex(RuntimeError, "no successful completed report"):
+                self.helper("claude_answer")(view)
+
+        # Gemini: AGREE step -> empty SUCCESS result -> late DISAGREE step must return AGREE.
+        cid = "00000000-0000-4000-8000-0000000000f1"
+        gemini_events = [
+            {"event": "init", "conversation_id": cid},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 1, "state": "DONE",
+                "step_type": "agent_response", "text_delta": agree,
+            }},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": ""}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 2, "state": "DONE",
+                "step_type": "agent_response", "text_delta": disagree,
+            }},
+        ]
+        obs_g = self.helper("stream_observer")("Gemini", session={"id": None})
+        wire_g = "".join(json.dumps(e) + "\n" for e in gemini_events)
+        obs_g("stdout", wire_g)
+        self.assertEqual(self.helper("gemini_answer")(wire_g), agree)
+        self.assertEqual(self.helper("gemini_answer")(obs_g.collected_stdout()), agree)
+
+    def test_gemini_filters_empty_subagent_info_before_session_capture_and_handles_null(self):
+        parent_cid = "00000000-0000-4000-8000-000000000101"
+        child_cid = "00000000-0000-4000-8000-000000000102"
+        session = {"id": None}
+        seen = []
+        obs = self.helper("stream_observer")("Gemini", checkpoint_report=seen.append, session=session)
+        parent_rep = report(body="Parent text.")
+        child_rep = report(body="Child text.", new_results="NEW: CHILD")
+        events = [
+            {"event": "init", "conversation_id": parent_cid},
+            # Empty dict subagent_info={} with child conversation_id must be filtered BEFORE session capture!
+            {"event": "step_update", "step_update": {
+                "conversation_id": child_cid, "step_index": 1, "state": "DONE",
+                "step_type": "agent_response", "text_delta": child_rep, "subagent_info": {},
+            }},
+            # Explicit null subagent_info is an unset optional field -> normal parent step.
+            {"event": "step_update", "step_update": {
+                "conversation_id": parent_cid, "step_index": 2, "state": "DONE",
+                "step_type": "agent_response", "text_delta": parent_rep, "subagent_info": None,
+            }},
+            {"event": "result", "result": {"conversation_id": parent_cid, "status": "SUCCESS", "response": ""}},
+        ]
+        wire = "".join(json.dumps(e) + "\n" for e in events)
+        obs("stdout", wire)
+        self.assertEqual(session["id"], parent_cid)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("CHILD", seen[0]["new_results"])
+        self.assertEqual(self.helper("gemini_answer")(wire), parent_rep)
+        self.assertEqual(self.helper("gemini_answer")(obs.collected_stdout()), parent_rep)
+
+    def test_gemini_empty_followup_step_and_interleaved_steps(self):
+        cid = "00000000-0000-4000-8000-000000000103"
+        rep = report(body="Assembled interleaved parent report.")
+        half = len(rep) // 2
+        events = [
+            {"event": "init", "conversation_id": cid},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 1, "state": "ACTIVE",
+                "step_type": "agent_response", "text_delta": rep[:half],
+            }},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 2, "state": "ACTIVE",
+                "step_type": "agent_response", "text_delta": "side step",
+            }},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 1, "state": "DONE",
+                "step_type": "agent_response", "text_delta": rep[half:],
+            }},
+            # Empty follow-up step must NOT wipe step 1's assembled text.
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 3, "state": "DONE",
+                "step_type": "agent_response", "text_delta": "",
+            }},
+            {"event": "step_update", "step_update": {
+                "conversation_id": cid, "step_index": 4, "state": "DONE",
+                "step_type": "agent_response", "text_delta": None,
+            }},
+            {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": ""}},
+        ]
+        wire = "".join(json.dumps(e) + "\n" for e in events)
+        obs = self.helper("stream_observer")("Gemini", session={"id": None})
+        obs("stdout", wire)
+        self.assertEqual(self.helper("gemini_answer")(wire), rep)
+        self.assertEqual(self.helper("gemini_answer")(obs.collected_stdout()), rep)
+
+    def test_claude_terminal_result_checkpoint_observed_and_duplicates_suppressed(self):
+        # Result-only checkpoint on Claude must observe and fire callback once.
+        seen_only = []
+        mon_only = mock.Mock()
+        obs_only = self.helper("stream_observer")("Claude", monitor=mon_only, checkpoint_report=seen_only.append)
+        obs_only("stdout", json.dumps(terminal_event(result=report())) + "\n")
+        self.assertEqual(len(seen_only), 1)
+        mon_only.observe.assert_called_once()
+
+        # Assistant + identical terminal result must log only ONCE (no duplicate).
+        seen_both = []
+        mon_both = mock.Mock()
+        obs_both = self.helper("stream_observer")("Claude", monitor=mon_both, checkpoint_report=seen_both.append)
+        obs_both("stdout", json.dumps(assistant_event(report())) + "\n")
+        obs_both("stdout", json.dumps(terminal_event(result=report())) + "\n")
+        self.assertEqual(len(seen_both), 1)
+        mon_both.observe.assert_called_once()
+
+    # --- F3: LF-only grammar, strict checkpoints, fenced examples, Danger Pass, oversized synthesis dissent ---
+    def test_lf_only_grammar_rejects_unicode_separators_as_verdict_or_checkpoint_boundaries(self):
+        for sep in ("\u2028", "\u2029", "\x85", "\r"):
+            with self.subTest(sep=repr(sep)):
+                self.assertIsNone(self.helper("verdict_of")(f"Body{sep}VERDICT: AGREE"))
+                self.assert_report_invalid(f"{checkpoint()}\nBody{sep}VERDICT: AGREE")
+                self.assertIsNone(self.helper("checkpoint_of")(f"Prefix{sep}{checkpoint()}"))
+
+    def test_fenced_or_double_cr_verdict_cannot_supply_a_vote(self):
+        for raw in (report(body="I dissent.\nVERDICT: DISAGREE\n```text\n" + checkpoint()),
+                    report(body="Example\n~~~"), report().rstrip("\n") + "\r\r\n"):
+            with self.subTest(raw=raw):
+                normalized = self.helper("normalize_report")(raw)
+                self.assertIsNone(self.helper("verdict_of")(normalized))
+                self.assert_report_invalid(normalized)
+
+    def test_interleaved_gemini_steps_never_discard_a_report_prefix(self):
+        observer = self.helper("stream_observer")("Gemini")
+        def step(index, delta):
+            observer.process({"event": "step_update", "step_update": {
+                "step_type": "agent_response", "step_index": index, "text_delta": delta}})
+        with mock.patch.object(self.runner, "CAPTURE_MAX_BYTES", 2048):
+            step(1, "x" * 1200)
+            with self.assertRaises(self.runner.StreamLimitExceeded):
+                step(2, "y" * 1200)
+
+    def test_checkpoint_strict_fields_fenced_examples_and_empty_fence_body(self):
+        parse_cp = self.helper("checkpoint_of")
+        # Extra field, unstructured line, blank line, and indented key inside checkpoint are rejected.
+        for bad_cp in (
+            checkpoint().replace("END CHECKPOINT", "extra: nope\nEND CHECKPOINT"),
+            checkpoint().replace("END CHECKPOINT", "unstructured note\nEND CHECKPOINT"),
+            checkpoint().replace("END CHECKPOINT", "\nEND CHECKPOINT"),
+            checkpoint().replace("elapsed:", "  elapsed:"),
+        ):
+            with self.subTest(bad_cp=bad_cp):
+                self.assertIsNone(parse_cp(bad_cp))
+        # Fenced example CHECKPOINT alone never satisfies checkpoint_of (cannot reset live miss).
+        fenced_only = f"Example:\n```text\n{checkpoint()}\n```\n"
+        self.assertIsNone(parse_cp(fenced_only))
+        # Quoted CHECKPOINT inside fenced code in the body is NOT rejected as a duplicate checkpoint!
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                body = f"The protocol block looks like:\n{fence}text\n{checkpoint('NONE')}\n{fence}\nVerified."
+                cp, verdict = self.assert_report_valid(report(body=body, new_results="NEW: audited runner"))
+                self.assertEqual(cp["new_results"], "NEW: audited runner")
+                self.assertEqual(verdict, "AGREE")
+        # Empty Markdown fences are NOT substantive body content.
+        for empty_fence in ("```\n```", "```python\n\n```", "~~~\n   \n~~~"):
+            with self.subTest(empty_fence=empty_fence):
+                self.assert_report_invalid(report(body=empty_fence))
+        # Non-empty fenced code block IS substantive.
+        self.assert_report_valid(report(body="```python\nassert True\n```"))
+
+    def test_danger_pass_rejects_prose_false_positives_and_accepts_colons_tables_and_markdown(self):
+        validate = self.helper("validate_report")
+        for false_pos in (
+            "Note: FIX the typo later",
+            "Plan: CLEAR the cache first",
+            "CLEAR-cut proof of Lemma 1.",
+            "FIX-me note: check later.",
+            "BLOCKS-style architecture.",
+            "Q: FIX, CLEAR or BLOCKS? We decide later",
+            "### Part 1: FIX: heading only",
+            "| Part | CLEAR/FIX/BLOCKS | scope |",
+            "| Part | CLEAR | --- |",
+            "```text\nFIX: fenced example only\n```",
+        ):
+            with self.subTest(false_pos=false_pos), self.assertRaisesRegex(ValueError, "structured verdict"):
+                validate(report(body=false_pos), danger_pass=True)
+        for true_pos in (
+            "Part 1: Proof of Theorem 2: CLEAR. Checked all edge cases.",
+            "scripts/consensus:1954: FIX: tighten verdict regex.",
+            "Part A — CLEAR: verified finite cases.",
+            "**FIX** (Part A): supply base case.",
+            "**Part:** FIX — supply base case.",
+            "> FIX: supply the missing base case.",
+            "| Part 1 | CLEAR | verified finite cases |",
+            "| Section 2: Lemma | **FIX** | add finiteness hypothesis |",
+        ):
+            with self.subTest(true_pos=true_pos):
+                validate(report(body=true_pos), danger_pass=True)
+
+    def test_oversized_synthesis_dissent_is_classified_before_compression(self):
+        large_disagree = report(body="x" * 45000, verdict="DISAGREE")
+        with self.assertRaises(self.runner.InvalidReport) as ctx:
+            self.helper("validate_report")(large_disagree, synthesis=True)
+        self.assertNotIsInstance(ctx.exception, self.runner.ReportTooLong)
+        self.assertIn("dissents", str(ctx.exception))
+
+        # recover_report with synthesis=True never demands Keep VERDICT: DISAGREE.
+        monitor = self.helper("CheckpointMonitor")(interval=100)
+        notice = mock.Mock()
+        invoke = mock.Mock(return_value=("", report(body="Clean agreed synthesis.", verdict="AGREE")))
+        self.helper("recover_report")(
+            invoke, "Synth recovery.", 10, monitor,
+            self.runner.ReportTooLong(50000, "DISAGREE"), notice, synthesis=True,
+        )
+        sent_prompt = invoke.call_args.args[0]
+        self.assertNotIn("COMPRESSION ONLY", sent_prompt)
+        self.assertNotIn("VERDICT: DISAGREE", sent_prompt)
+        self.assertIn("Synthesis dissents from the agreed result", sent_prompt)
+        notice.assert_not_called()
+
+        # If a synthesis recovery itself returns oversized DISAGREE, do NOT re-compress toward DISAGREE.
+        invoke2 = mock.Mock(return_value=("", large_disagree))
+        with self.assertRaisesRegex(self.runner.InvalidReport, "dissents"):
+            self.helper("recover_report")(
+                invoke2, "Synth recovery.", 10, monitor, None, notice, synthesis=True,
+            )
+        invoke2.assert_called_once()
+        notice.assert_not_called()
+
+    # --- F4: Nonblocking FIFO-safe context reading and no hash prompt without context ---
+    def test_context_helpers_reject_fifo_and_directory_nonblocking(self):
+        fifo = self.root / "input.fifo"
+        os.mkfifo(fifo, 0o600)
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            self.helper("read_context_file")(str(fifo))
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            self.helper("hash_regular_file")(str(fifo))
+        self.assertLess(time.monotonic() - started, 1.0)
+        sub = self.root / "subdir"
+        sub.mkdir()
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            self.helper("read_context_file")(str(sub))
+        # Regular CRLF file hashes exact raw bytes while normalizing returned text.
+        reg = self.root / "paper.txt"
+        raw = b"line1\r\nline2\r\n"
+        reg.write_bytes(raw)
+        import hashlib
+        text, sha = self.helper("read_context_file")(str(reg))
+        self.assertEqual(text, "line1\nline2\n")
+        self.assertEqual(sha, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.helper("hash_regular_file")(str(reg)), sha)
+
+    def test_danger_pass_omits_hash_citation_instructions_when_no_context(self):
+        p_pin = self.helper("build_prompt")(
+            "Claude", "Codex", "Q?", [], True, context="", blind_pin=True, danger_pass=True,
+        )
+        p_syn = self.helper("build_synthesis_prompt")(
+            "Q?", transcript="T", context="", danger_pass=True, has_context=False,
+        )
+        p_cold = self.helper("build_cold_reader_prompt")(
+            "Q?", candidate="A", context="", danger_pass=True, has_context=False,
+        )
+        for label, prompt in (("pin", p_pin), ("synth", p_syn), ("cold", p_cold)):
+            with self.subTest(phase=label):
+                self.assertNotIn("SHA-256", prompt)
+                self.assertNotIn("target file labels", prompt)
+        # With context, all three include SHA-256 citation instructions.
+        p_pin_c = self.helper("build_prompt")(
+            "Claude", "Codex", "Q?", [], True, context="DOC", blind_pin=True, danger_pass=True,
+        )
+        p_syn_c = self.helper("build_synthesis_prompt")(
+            "Q?", transcript="T", context="DOC", danger_pass=True, has_context=True,
+        )
+        p_cold_c = self.helper("build_cold_reader_prompt")(
+            "Q?", candidate="A", context="DOC", danger_pass=True, has_context=True,
+        )
+        for label, prompt in (("pin", p_pin_c), ("synth", p_syn_c), ("cold", p_cold_c)):
+            with self.subTest(phase=label):
+                self.assertIn("SHA-256", prompt)
+
+    # --- F5: Native store fences & audited-tree detection ---
+    def test_fences_forbid_native_provider_stores_and_detect_artifacts_in_audited_tree(self):
+        p0 = self.helper("build_prompt")(
+            "Claude", "Codex", "Q?", [], True, blind_pin=True,
+            fenced_paths=("/tmp/p.md", "/tmp/p.md.cold-reader-stream.jsonl"),
+        )
+        for store in ("~/.claude/", "~/.codex/", "~/.gemini/"):
+            self.assertIn(store, p0)
+        self.assertIn("cold-reader-stream.jsonl", p0)
+
+        cold_fence = self.helper("build_fence_notice")(
+            ("/tmp/p.md", "/tmp/p.md.*-stream.jsonl"),
+            heading="FENCED RUNNER ARTIFACTS (DO NOT READ OR INSPECT — preserve cold isolation):",
+        )
+        for store in ("~/.claude/", "~/.codex/", "~/.gemini/"):
+            self.assertIn(store, cold_fence)
+        self.assertNotIn(".claude-stream.jsonl", cold_fence)
+        self.assertNotIn(".codex-stream.jsonl", cold_fence)
+        self.assertNotIn(".gemini-stream.jsonl", cold_fence)
+
+        repo = self.root / "repo"
+        (repo / ".git").mkdir(parents=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        ctx_file = repo / "paper.txt"
+        ctx_file.write_text("x", encoding="utf-8")
+        detect = self.helper("find_artifacts_in_audited_tree")
+        self.assertTrue(detect([str(repo / "debate.md")], [str(ctx_file)], cwd=str(repo)))
+        self.assertEqual(detect([str(outside / "debate.md")], [str(ctx_file)], cwd=str(repo)), [])
+
+    # --- Minor: Subscription probes and Gemini model-only provenance ---
+    def test_subscription_probes_fix_claude_not_logged_in_json_array_codex_api_key_and_agy_last_sign_in(self):
+        def fake_which(name):
+            return f"/fake/{name}"
+
+        def make_proc(code, out, err=""):
+            return types.SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+        responses = {
+            "claude": make_proc(0, "Not logged in\n"),
+            "codex": make_proc(0, "Logged in using an API key - sk-test\n"),
+            "agy": make_proc(0, "Last sign in: 2026-12-12\nQuota:\nGemini Models 90%\n"),
+        }
+
+        def fake_run(cmd, **kwargs):
+            return responses[Path(cmd[0]).name]
+
+        with mock.patch.object(self.runner.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(self.runner.subprocess, "run", side_effect=fake_run):
+            info = self.helper("detect_subscriptions")()
+        self.assertFalse(info["providers"]["claude"]["available"])
+        self.assertFalse(info["providers"]["codex"]["available"])
+        self.assertIn("API key", info["providers"]["codex"]["auth_detail"])
+        self.assertNotIn("sk-test", json.dumps(info))
+        self.assertTrue(info["providers"]["gemini"]["available"])
+        self.assertEqual(info["available_participants"], ["Gemini"])
+
+        # JSON array from Claude auth status must NOT raise AttributeError.
+        responses["claude"] = make_proc(0, "[]")
+        responses["codex"] = make_proc(0, "Logged in using ChatGPT\n")
+        responses["agy"] = make_proc(0, "Please sign in to view quota\n")
+        with mock.patch.object(self.runner.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(self.runner.subprocess, "run", side_effect=fake_run):
+            info2 = self.helper("detect_subscriptions")()
+        self.assertFalse(info2["providers"]["claude"]["available"])
+        self.assertTrue(info2["providers"]["codex"]["available"])
+        self.assertFalse(info2["providers"]["gemini"]["available"])
+
+    def test_gemini_model_only_override_records_model_derived_effort(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            sel = self.helper("resolve_models")({"Gemini": {"model": "gemini-4-neon-high"}})
+        self.assertEqual(sel["models"]["gemini"]["model"], "gemini-4-neon-high")
+        self.assertEqual(sel["models"]["gemini"]["effort"], "model-derived")
+        self.assertIn("model-derived", sel["models"]["gemini"]["effort_source"])
+        # Env-var Gemini model-only override also records model-derived effort.
+        with mock.patch.dict(os.environ, {"CONSENSUS_GEMINI_MODEL": "gemini-4-neon-high"}, clear=True), \
+                mock.patch.object(self.runner, "GEMINI_MODEL", "gemini-4-neon-high"):
+            sel2 = self.helper("resolve_models")()
+            with mock.patch.object(self.runner.shutil, "which", return_value=None):
+                listed = self.helper("detect_subscriptions")()["providers"]["gemini"]
+            self.assertEqual(listed["default_effort"], "model-derived")
+        self.assertEqual(sel2["models"]["gemini"]["effort"], "model-derived")
+        self.assertIn("model-derived", sel2["models"]["gemini"]["effort_source"])
+        # Explicit effort override still records the explicit effort.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            sel3 = self.helper("resolve_models")(
+                {"Gemini": {"model": "gemini-4-neon-high", "effort": "high"}}
+            )
+        self.assertEqual(sel3["models"]["gemini"]["effort"], "high")
+        self.assertIn("override", sel3["models"]["gemini"]["effort_source"])
+
+    def test_codex_oversized_tail_uses_lf_only_boundaries_and_normalizes_crlf(self):
+        identity = CodexSessionTests.ORIGINAL_ID
+
+        def run_with_output(raw_text):
+            def fake_stream(command, _env, _timeout, **kwargs):
+                Path(command[command.index("-o") + 1]).write_bytes(raw_text.encode("utf-8"))
+                obs = kwargs["text_observer"]
+                obs("stdout", json.dumps({"type": "thread.started", "thread_id": identity}) + "\n")
+                obs("stdout", json.dumps({"type": "turn.completed"}) + "\n")
+                return 0, "", ""
+
+            with mock.patch.object(self.runner, "_run_streaming", side_effect=fake_stream):
+                return self.helper("run_codex")("fixture", session={}, timeout=1)
+
+        # > 2 * REPORT_MAX_BYTES with U+2028 before VERDICT: DISAGREE -> verdict is None (LF-only!).
+        with self.assertRaises(self.runner.ReportTooLong) as err_sep:
+            run_with_output("x" * 90000 + "\u2028VERDICT: DISAGREE\n")
+        self.assertIsNone(err_sep.exception.verdict)
+
+        # > 2 * REPORT_MAX_BYTES with LF + CRLF ending -> pins DISAGREE cleanly.
+        with self.assertRaises(self.runner.ReportTooLong) as err_lf:
+            run_with_output("x" * 90000 + "\nVERDICT: DISAGREE\r\n")
+        self.assertEqual(err_lf.exception.verdict, "DISAGREE")
+
+        # Raw size slightly > 40000 only because of CRLF endings (normalized <= 40000) succeeds.
+        base = report(body="")
+        crlf_body = "a\r\n" * 13000  # 39000 bytes raw, 26000 bytes normalized
+        text_crlf = f"{checkpoint()}\r\n\r\n{crlf_body}\r\nVERDICT: AGREE\r\n"
+        # Pad raw bytes just over 40000 while keeping normalized bytes <= 40000.
+        pad = "b\r\n" * 600
+        text_crlf = f"{checkpoint()}\r\n\r\n{crlf_body}{pad}\r\nVERDICT: AGREE\r\n"
+        self.assertGreater(len(text_crlf.encode("utf-8")), REPORT_BYTE_LIMIT)
+        self.assertLessEqual(len(self.helper("normalize_report")(text_crlf).encode("utf-8")), REPORT_BYTE_LIMIT)
+        returned = run_with_output(text_crlf)
+        self.assertEqual(self.helper("verdict_of")(returned), "AGREE")
 
 
 if __name__ == "__main__":

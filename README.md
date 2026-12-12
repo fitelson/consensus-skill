@@ -143,7 +143,7 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 - `--participants LIST`: 2 or 3 comma-separated providers from `claude,codex,gemini`
   (accepts `agy` / `openai` aliases, plus optional `:model[:effort]` overrides);
 - `--list-providers`: probe installed CLIs and print authenticated subscriptions as JSON;
-- `--pick`: interactively prompt to choose 2 or 3 authenticated models;
+- `--pick`: interactively prompt to choose 2 or 3 authenticated models (incompatible with `--no-prompt` and `--participants`);
 - `--no-prompt`: never prompt interactively (defaults to `claude,codex` when `--participants` is omitted);
 - `--resolve-models`: print model IDs, efforts, and provenance as JSON without
   starting a debate or consuming model usage; defaults need no documentation fetch;
@@ -174,6 +174,10 @@ Run `consensus --help` for the complete CLI reference. Important options are:
   capped by the common live-call limit; zero is invalid;
 - `--gemini-timeout SECS`: Gemini live-call deadline; defaults to the common cap, positive only,
   capped by the common live-call limit; zero is invalid;
+- `--gemini-prompt-max-bytes N`: conservative UTF-8 byte ceiling for fully
+  assembled Gemini (`agy`) prompts before spawn (default `180000`, env
+  `CONSENSUS_GEMINI_PROMPT_MAX_BYTES`, guarding against an observed 192,000-byte
+  `agy` transport truncation limit);
 - `--overwrite`: explicitly allow existing output reuse; never permits
   artifact collisions or unsafe symlink redirection;
 - `--first {claude,codex,gemini}`: opening participant (must be in `--participants`);
@@ -182,15 +186,17 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 - `--no-synthesize`: return all N final agreeing turns without a fresh synthesis;
 - `--no-save`: do not write the Markdown transcript; the progress log, private
   journals for all active participants, and protocol manifest are still written;
-- `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256`) to private
+- `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256` and `body_sha256`) to private
   `<progress>.pins.json` before any peer output is revealed in Round 1;
 - `--danger-pass`: adversarial falsification mode; implies `--blind-pins`,
-  checks start-vs-end SHA-256 equality on `--context` files, and requires
+  checks start-vs-end SHA-256 equality on regular `--context` files nonblocking
+  (recording `matched`/`mismatched`/`unchecked` status), and requires unfenced
   structured `CLEAR`, `FIX`, or `BLOCKS` verdict lines;
 - `--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`: after
   consensus and synthesis, runs an isolated fresh session (withholding the
-  debate transcript, blind pins, and peer identities; incompatible with
-  `--no-synthesize`) to audit the final answer.
+  debate transcript, blind pins, and peer identities; fencing runner artifacts
+  and native provider stores by prompt; incompatible with `--no-synthesize`) to
+  audit the final answer, retaining agreed synthesis if the cold reader fails.
 
 The `--blind-pins`, `--danger-pass`, and `--cold-reader` options are adapted
 from ideas in Jacob Lettie and the Purity of Pure team's guide, *Checkable by
@@ -263,10 +269,23 @@ the report undelivered rather than falsely treating it as a valid answer.
 If a report is malformed, the recovery prompt identifies the validation
 failure. When the first oversized reply occurs during that recovery, a
 single compression request can use the remaining time in the same session.
-The runner checks that an exact verdict survives compression. Danger Pass
-accepts findings like `**Lemma 1: FIX, add the missing case.**` as well as
-plain `FIX: ...` lines. Each tag needs a finding on the same line.
-The final consensus verdict still has to match exactly.
+The runner checks that an exact verdict survives compression, while oversized
+synthesis dissent is classified as dissent before compression so recovery never
+requests `VERDICT: DISAGREE`. Report parsing uses LF-only line boundaries and
+ignores Markdown fenced code blocks for `CHECKPOINT` / `END CHECKPOINT` markers
+and Danger Pass verdict lines. Danger Pass accepts findings like
+`**Lemma 1: FIX, add the missing case.**`, `Part 1: Lemma 2: CLEAR. Checked.`,
+and three-cell Markdown tables as well as plain `FIX: ...` lines while rejecting
+prose false positives (`Note: FIX ...`, `CLEAR-cut`). Each tag needs a finding
+on the same line; the final consensus verdict still has to match exactly.
+
+Each `--context` input must be a regular UTF-8 file of at most 64,000,000
+bytes. Gemini also has a separate limit on the whole prompt. After observing
+truncation at 192,000 bytes in a review, we set the default
+`--gemini-prompt-max-bytes` to 180,000 UTF-8 bytes. The runner checks known
+inputs before reserving files and the full prompt before each `agy` launch.
+It never retries an undelivered prompt. The question, task, candidate answer
+and verdict instructions precede the reference documents.
 
 ## Artifacts and privacy
 
@@ -285,16 +304,26 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
 - `debate.progress.md.protocol.json`: runner identity, active participants,
   protocol version, and enforced deadlines.
 
-Before writing, the runner reserves disjoint paths for all artifacts and rejects
-canonical-path or native same-inode aliases, including fresh case-variant paths
-on case-insensitive filesystems. New outputs are reserved exclusively, so a file
+Before writing, the runner verifies required active/cold-reader CLIs on `PATH`,
+canonicalizes every artifact path once (`realpath` on raw parent before `..`,
+validated final basename, never following leaf symlinks), and reserves disjoint
+paths for all artifacts while rejecting canonical-path or native same-inode
+aliases, including fresh case-variant paths on case-insensitive filesystems.
+New outputs are reserved exclusively with explicit `0600` mode, so a file
 appearing during validation is never implicitly overwritten. Existing artifacts
 must retain owner-write permission; unsupported read-only modes are rejected
 before any previous artifact is cleared. Existing outputs are refused unless
 `--overwrite` is explicit; even then, collisions and unsafe symlink redirection
-remain forbidden. Defaults use unique per-run names. Atomic replacement uses
-unique exclusive temporary files, fsyncs content and directories, and preserves
-or narrows private permissions. New sensitive artifacts are private by default.
+remain forbidden. The runner holds advisory locks across atomic replacements
+so a second run cannot overwrite active files. Defaults use unique per-run
+names. Atomic replacement uses
+unique exclusive temporary files (cleaned up on write/replace failure), fsyncs
+content and directories, and preserves or narrows private permissions. If
+artifacts are placed inside the audited git repository or a `--context`
+directory, the runner warns on `stderr` and in the progress log because prompt
+fences are not an OS filesystem sandbox; place `--save` and `--progress`
+outside the audited tree for stronger separation. New sensitive artifacts are
+private by default.
 
 Startup clearing uses the held descriptor for each authorized existing output,
 not a newly swapped pathname occupant. Multiply-linked outputs are refused.
@@ -321,8 +350,9 @@ an I/O failure prevents writing; such failures are reported to stderr.
 
 Valid semantic checkpoint contents are persisted in the progress log. Per-miss
 semantic deadline entries require separate callbacks; checkpoint journaling
-alone does not persist the miss counter. Both research monitors and synthesis
-register these callbacks, including same-session recovery.
+alone does not persist the miss counter. All active participant research
+monitors, the synthesis monitor, and the cold-reader monitor register these
+callbacks, including same-session recovery.
 
 The Markdown transcript is the normal shareable artifact after review; private
 permissions are not automatically widened for sharing. The progress log and
@@ -353,11 +383,13 @@ the transcript and auxiliary artifacts before sharing them.
 - `CONSENSUS_CODEX_REASONING_EFFORT`
 - `CONSENSUS_GEMINI_MODEL`
 - `CONSENSUS_GEMINI_EFFORT`
+- `CONSENSUS_GEMINI_PROMPT_MAX_BYTES`
 
 When unset, Claude uses `claude-opus-5-5`/`xhigh`, Codex uses
 `gpt-6.2-sol`/`xhigh`, and Gemini (`agy`) uses `gemini-4-neon-xhigh` (whose
 slug already encodes `xhigh`, so `--effort` is only passed to `agy` when
-`CONSENSUS_GEMINI_EFFORT` or an inline override sets an explicit effort). All
+`CONSENSUS_GEMINI_EFFORT` or an inline override sets an explicit effort; a
+model-only Gemini override records `effort: "model-derived"`). All
 defaults are fixed pins; no model documentation is fetched by default. Set
 overrides only for an intentional per-run alternative. No machine or app
 settings are modified. Account/gateway availability remains enforced by the
