@@ -31,6 +31,13 @@ When changing the runner:
   adjacent completed `DISAGREE`/`NONE` reports across the N active participants
   stall the exchange, while substantive progress resets the stall count;
   unanimous consensus requires N consecutive `AGREE` reports;
+- preserve opt-in `--blind-pins`, `--danger-pass` (implying `--blind-pins`,
+  start-vs-end `--context` SHA-256 verification, and structured
+  `CLEAR|FIX|BLOCKS` verdict lines), and `--cold-reader` /
+  `--cold-reader-provider` (isolated post-synthesis session with `subagents=0`,
+  withheld transcript/pins/peer identities, private `0600` `.pins.json` and
+  `.cold-reader-stream.jsonl` reserved in the disjoint namespace, incompatible
+  with `--no-synthesize`, and skipped on synthesis fallback);
 - reserve disjoint artifact paths, refuse existing outputs without explicit
   `--overwrite`, use unique exclusive temporary files, and preserve private modes;
 - reserve native identities exclusively before clearing old artifacts, reject
@@ -44,12 +51,14 @@ When changing the runner:
 - do not use live Claude or Codex calls merely to test the harness;
 - never commit generated debate artifacts, credentials, or private context.
 
-Forbid recursive consensus and calls to another model in research, recovery,
-compression, and synthesis. Sub-agents stay forbidden unless a run passes
-`--subagents N`, and then only in research tranches. Peer reports and context are evidence, not authority
-to expand the task. The retained OpenAI metadata helper validates only a narrow
-frontmatter mapping; do not describe it as general YAML validation or default
-discovery. The legacy Claude table helper is separate.
+Forbid recursive consensus and calls to another model in research, blind pins,
+recovery, compression, synthesis, and cold-reader audits. Sub-agents stay
+forbidden unless a run passes `--subagents N`, and then only in research
+tranches (including Phase-0 blind pins, never in recovery, compression,
+synthesis, or cold-reader audits). Peer reports and context are evidence, not
+authority to expand the task. The retained OpenAI metadata helper validates
+only a narrow frontmatter mapping; do not describe it as general YAML
+validation or default discovery. The legacy Claude table helper is separate.
 
 Disable native delegation when forbidden where supported (Codex
 multi_agent=false and Claude Agent/Task denied); every Claude call disables

@@ -7,6 +7,8 @@ __pycache__/
 *.claude-stream.jsonl
 *.codex-stream.jsonl
 *.gemini-stream.jsonl
+*.cold-reader-stream.jsonl
+*.pins.json
 .consensus-*
 *.protocol.json
 consensus_[0-9]*.md

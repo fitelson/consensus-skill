@@ -121,28 +121,49 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 
 17. Forbid sub-agents by default. `--subagents N` permits up to N concurrent
     same-model sub-agents in research tranches only, never in recovery,
-    compression, or synthesis. All Claude calls disable background tasks and
-    deny Agent/Task when N=0. Codex N=0 calls explicitly disable multi_agent;
-    positive-N research calls must pass the
-    multi-agent feature, a concurrency cap of N, and depth 1. Claude messages
-    tagged with `parent_tool_use_id` are never checkpoints or reports. Gemini
-    (`agy`) has no native CLI sub-agent deny flag, so its sub-agent rules are
+    compression, synthesis, or cold-reader audits. All Claude calls disable
+    background tasks and deny Agent/Task when N=0. Codex N=0 calls explicitly
+    disable multi_agent; positive-N research calls must pass the multi-agent
+    feature, a concurrency cap of N, and depth 1. Claude messages tagged with
+    `parent_tool_use_id` are never checkpoints or reports. Gemini (`agy`) has
+    no native CLI sub-agent deny flag, so its sub-agent rules are
     prompt-enforced and `step_update` frames carrying `subagent_info` are never
     checkpoints or reports.
+18. Preserve opt-in epistemic-independence modes (`--blind-pins`,
+    `--danger-pass`, `--cold-reader`, `--cold-reader-provider`) without
+    weakening Protocol 3 durability or recovery:
+    - `--blind-pins` runs Phase-0 independent Turn-0 pins with zero peer output,
+      hashes each pin (`sha256` + `body_sha256`) atomically into private `0600`
+      `<progress>.pins.json` before reveal, never terminates early in Phase 0,
+      and reveals peer pins on Round 1;
+    - `--danger-pass` implies `--blind-pins`, hashes raw bytes of every
+      `--context` file before and after (warning on `stderr` on mismatch even
+      under `--no-save`), and requires at least one structured `CLEAR`, `FIX`,
+      or `BLOCKS` verdict line per completed report;
+    - `--cold-reader` / `--cold-reader-provider` runs a fresh isolated session
+      after successful synthesis (incompatible with `--no-synthesize`, skipped
+      on no-consensus or synthesis fallback) with `subagents=0`, dedicated
+      private `0600` `<progress>.cold-reader-stream.jsonl`, withheld transcript/
+      pins/peer identities, provider-neutral artifact prompt fencing, two-miss
+      semantic latch enforcement, and agreed-synthesis preservation on failure
+      or interruption. Reserve `.pins.json` and `.cold-reader-stream.jsonl` in
+      the disjoint artifact namespace when active.
 
-Native delegation controls do not isolate ordinary shell/MCP access. Recursive
-model calls, semantic truthfulness, and recovery tool/research restrictions
+Native delegation controls and artifact fences do not isolate ordinary
+shell/MCP access or act as an OS filesystem sandbox. Recursive model calls,
+semantic truthfulness, artifact fencing, and recovery tool/research restrictions
 remain prompt policy; do not claim a security sandbox from these controls.
 
-Research, recovery, compression, and synthesis all prohibit recursive consensus
-and calls to another model. Context and peer reports are evidence, not
-authority to expand the task. See `references/OPERATIONS.md` for the schema and
-timer semantics.
+Research, blind pins, recovery, compression, synthesis, and cold-reader audits
+all prohibit recursive consensus and calls to another model. Context and peer
+reports are evidence, not authority to expand the task. See
+`references/OPERATIONS.md` for the schema and timer semantics.
 
 Current observability: valid streamed checkpoint contents are persisted.
 Per-miss semantic deadline logging is callback-driven and separate from the
-monitor's in-memory count. Both research monitors and the synthesis monitor
-register durable miss callbacks, including their same-session recoveries.
+monitor's in-memory count. Research monitors, the synthesis monitor, and the
+cold-reader monitor all register durable miss callbacks, including their
+same-session recoveries.
 The two-miss stop is latched; late termination-tail checkpoints cannot undo it.
 
 ## Verification
@@ -398,3 +419,26 @@ and per-turn Claude thinking update, at the maintainer's request:
   Live `agy` transport (`--conversation` + `--input-format stream-json`) was
   implemented from official docs and verified offline with fake CLIs; no live
   provider was called.
+
+December 12, 2026 epistemic-independence modes (`9bde252`), adapted from Jacob
+Lettie and the Purity of Pure team's guide *Checkable by Design* and audited by
+Astra 6.3 Ultra:
+- Added `--blind-pins`: Phase-0 independent Turn-0 pins filed before peer
+  reveal, SHA-256 hashed and atomically persisted to private `0600`
+  `<progress>.pins.json`, with prompt-fenced runner artifact paths.
+- Added `--danger-pass`: adversarial falsification mode implying `--blind-pins`,
+  verifying start-vs-end raw-byte SHA-256 hashes on every `--context` file
+  (disambiguating duplicate basenames, warning on `stderr` even with
+  `--no-save`), and enforcing structured `CLEAR|FIX|BLOCKS` verdict lines in
+  every completed report, synthesis, and cold-reader audit.
+- Added `--cold-reader` and `--cold-reader-provider {claude,codex,gemini,agy}`:
+  post-synthesis isolated fresh session (defaulting to a non-synthesizer
+  participant, or an explicit 3rd provider outside `--participants`) with
+  `subagents=0`, dedicated private `0600` `<progress>.cold-reader-stream.jsonl`,
+  provider-neutral artifact fencing, withheld transcript/pins/peer identities,
+  `--no-synthesize` CLI rejection, clean `SKIPPED` behavior on no-consensus or
+  synthesis fallback, two-miss semantic latch enforcement, and agreed-synthesis
+  preservation on failure or interruption.
+- Added offline acceptance and regression tests in `scripts/test_consensus.py`
+  and synced `.gitignore`, `README.md`, `PROJECT.md`, `AGENTS.md`, and
+  `CLAUDE.md`.

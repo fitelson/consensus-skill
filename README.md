@@ -269,6 +269,11 @@ For `--save debate.md --progress debate.progress.md`, the runner maintains:
 - `debate.progress.md.<participant>-stream.jsonl`: one raw stream journal per
   active participant (`.claude-stream.jsonl`, `.codex-stream.jsonl`,
   `.gemini-stream.jsonl`), created with mode `0600`;
+- `debate.progress.md.pins.json` (when `--blind-pins` or `--danger-pass` is
+  set): private `0600` record of Phase-0 blind pins with full SHA-256 digests
+  and reveal state;
+- `debate.progress.md.cold-reader-stream.jsonl` (when `--cold-reader` is set):
+  private `0600` stream journal for the isolated cold-reader session;
 - `debate.progress.md.protocol.json`: runner identity, active participants,
   protocol version, and enforced deadlines.
 
