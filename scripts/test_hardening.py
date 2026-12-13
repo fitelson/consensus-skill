@@ -913,14 +913,70 @@ class ReportValidationTests(RunnerCase):
                                    synthesis=True)
 
 
-    def test_normalization_tolerates_only_leading_blank_lines_and_crlf(self):
+    def test_normalization_repairs_formatting_without_changing_valid_reports(self):
         normalize = self.helper("normalize_report")
         self.assertEqual(normalize("\n \t\n" + report().replace("\n", "\r\n")), report())
         self.assert_report_valid(normalize("\r\n\r\n" + report()))
-        # An indented checkpoint line and padded verdicts stay invalid.
-        self.assert_report_invalid(normalize("  " + report()))
-        self.assert_report_invalid(normalize(report() + " "))
-        self.assert_report_invalid(normalize(" " + report().replace("VERDICT", " VERDICT")))
+        # A valid report is returned byte-for-byte unchanged, with no repair notes.
+        notes = []
+        self.assertEqual(normalize(report(), notes), report())
+        self.assertEqual(notes, [])
+        # Indented checkpoint lines and padded or indented verdicts are repaired.
+        for raw in ("  " + report(), report() + " ",
+                    " " + report().replace("VERDICT", " VERDICT")):
+            with self.subTest(raw=raw):
+                notes = []
+                repaired = normalize(raw, notes)
+                self.assert_report_valid(repaired)
+                self.assertEqual(self.helper("verdict_of")(repaired), "AGREE")
+                self.assertTrue(notes)
+
+    def test_multiple_checkpoint_blocks_keep_the_latest(self):
+        # Gemini-style final report that repeats its interim checkpoint first.
+        normalize = self.helper("normalize_report")
+        raw = (f"{checkpoint('NEW: interim progress', elapsed='5m')}\n\nPlanning sub-agents.\n\n"
+               f"{checkpoint('NEW: final finding', elapsed='18m')}\n\n{ANSWER}\nVERDICT: DISAGREE")
+        self.assert_report_invalid(raw)
+        notes = []
+        repaired = normalize(raw, notes)
+        cp, verdict = self.assert_report_valid(repaired)
+        self.assertEqual(cp["new_results"], "NEW: final finding")
+        self.assertEqual(cp["elapsed"], "18m")
+        self.assertEqual(verdict, "DISAGREE")
+        self.assertIn(ANSWER, repaired)
+        self.assertTrue(any("latest of 2" in note for note in notes))
+
+    def test_decorated_and_misplaced_controls_are_repaired(self):
+        normalize = self.helper("normalize_report")
+        decorated = ("Preamble before the checkpoint.\n**CHECKPOINT**\n"
+                     + "\n".join(f"- **{field}:** value {i}" for i, field in enumerate(FIELDS))
+                     .replace("value 2", "new: found x")
+                     + "\n**END CHECKPOINT**\n\n" + ANSWER + "\n\n**Verdict: agree.**")
+        cp, verdict = self.assert_report_valid(normalize(decorated))
+        self.assertEqual(verdict, "AGREE")
+        self.assertEqual(cp["new_results"], "NEW: found x")
+        # Verdict line not last: moved to the end.
+        moved = report().replace("VERDICT: AGREE", "")
+        moved = moved.replace(ANSWER, "VERDICT: AGREE\n" + ANSWER)
+        self.assertEqual(self.assert_report_valid(normalize(moved))[1], "AGREE")
+        # Missing END CHECKPOINT is closed; missing fields get explicit placeholders.
+        unterminated = checkpoint().replace("END CHECKPOINT\n", "").replace("END CHECKPOINT", "")
+        unterminated = unterminated.replace("token_cost: unavailable", "")
+        cp, _ = self.assert_report_valid(normalize(unterminated + "\n" + ANSWER + "\nVERDICT: AGREE"))
+        self.assertEqual(cp["token_cost"], "unavailable")
+
+    def test_repair_never_invents_a_checkpoint_or_verdict(self):
+        normalize = self.helper("normalize_report")
+        self.assert_report_invalid(normalize(f"{ANSWER}\nVERDICT: AGREE"))
+        self.assert_report_invalid(normalize(f"{checkpoint()}\n\n{ANSWER}"))
+
+    def test_conflicting_verdict_lines_use_the_last_and_are_noted(self):
+        normalize = self.helper("normalize_report")
+        raw = report(body=f"VERDICT: AGREE\n{ANSWER}", verdict="DISAGREE").replace(
+            "VERDICT: DISAGREE", "Verdict: DISAGREE")
+        notes = []
+        self.assertEqual(self.assert_report_valid(normalize(raw, notes))[1], "DISAGREE")
+        self.assertTrue(any("conflicting" in note for note in notes))
 
 
 class TerminalStreamTests(RunnerCase):
@@ -2417,11 +2473,16 @@ class AuditRepairHardeningTests(RunnerCase):
 
     def test_fenced_or_double_cr_verdict_cannot_supply_a_vote(self):
         for raw in (report(body="I dissent.\nVERDICT: DISAGREE\n```text\n" + checkpoint()),
-                    report(body="Example\n~~~"), report().rstrip("\n") + "\r\r\n"):
+                    report(body="Example\n~~~")):
             with self.subTest(raw=raw):
                 normalized = self.helper("normalize_report")(raw)
                 self.assertIsNone(self.helper("verdict_of")(normalized))
                 self.assert_report_invalid(normalized)
+        # A stray trailing CR on the verdict line is formatting, repaired to
+        # the canonical verdict; it is never treated as a different vote.
+        repaired = self.helper("normalize_report")(report().rstrip("\n") + "\r\r\n")
+        self.assertEqual(self.helper("verdict_of")(repaired), "AGREE")
+        self.assert_report_valid(repaired)
 
     def test_interleaved_gemini_steps_never_discard_a_report_prefix(self):
         observer = self.helper("stream_observer")("Gemini")

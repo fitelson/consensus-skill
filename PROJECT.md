@@ -91,7 +91,12 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    final complete six-field `CHECKPOINT` (strict unindented fields; Markdown
    fenced code examples ignored), a nonempty substantive answer (empty fences
    rejected), and a final-line `VERDICT: AGREE` or `VERDICT: DISAGREE`,
-   literally with no case or surrounding-space normalization. Do not mix an
+   literally with no case or surrounding-space normalization in the validator.
+   Before validation, `normalize_report` repairs formatting deterministically
+   (see the Checkpoint and report schema in OPERATIONS.md) and the runner logs
+   every repair; a report that already validates is left byte-for-byte
+   unchanged, and a report with no checkpoint block or no verdict line is never
+   repaired into a valid one. Do not mix an
    earlier checkpoint with a later verdict or accept explicit terminal failure
    as successful completion. Flush UTF-8 and trailing JSON without LF at stdout
    EOF, freeze Claude/Gemini terminal fallback at the first successful `result`
@@ -410,7 +415,8 @@ Runner fixes:
 - The fallback agreed answer, and `--no-synthesize`, publish both final
   agreeing reports.
 - A failed CLI exit logs a bounded stderr tail.
-- Blank lines before the checkpoint and CRLF endings are tolerated.
+- Blank lines before the checkpoint and CRLF endings are tolerated, and other
+  formatting problems are repaired and logged rather than rejected.
 - The manifest records effort provenance separately (`effort_source`).
 - Synthesis recovery logs stream-silence intervals.
 - `CheckpointMonitor` resolves its default interval at construction.

@@ -59,7 +59,13 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Read
   unindented fields, LF-only line boundaries, Markdown fenced code examples
   ignored) and requires a nonempty substantive answer and literal final-line
   `VERDICT: AGREE` or `VERDICT: DISAGREE`, with
-  no lowercase spelling or surrounding spaces. Required fields are `elapsed`,
+  no lowercase spelling or surrounding spaces. Formatting alone never rejects a
+  turn: before validation the runner deterministically repairs formatting
+  (repeated interim checkpoint blocks, decorated/indented/bulleted markers,
+  unterminated blocks, missing or empty fields, non-canonical `new_results`,
+  misplaced or decorated verdict lines) and logs each repair in the progress
+  file. A report with no checkpoint or no verdict at all is not formatting and
+  still goes to bounded recovery. Required fields are `elapsed`,
   `tentative_verdict`, `new_results`, `current_obstruction`, `next_bounded_step`,
   and `token_cost`.
 - Completed `new_results` must be `NONE`, `NONE: reason`, or `NEW: concrete

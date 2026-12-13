@@ -221,9 +221,33 @@ Before validation the runner drops blank lines ahead of the checkpoint and
 converts CRLF line endings. Report parsing uses LF-only line boundaries across
 checkpoints, verdicts, bodies, validation, and oversized Codex tails; Unicode
 line separators (U+2028, U+2029, U+0085) inside a report remain ordinary text,
-not event or report line boundaries. Nothing else is normalized: an indented
-`CHECKPOINT` line, unknown/extra/indented lines inside the checkpoint block, or
-a padded verdict line is rejected. `tentative_verdict` remains a required
+not event or report line boundaries.
+
+Formatting never rejects a turn by itself. If the normalized report does not
+already validate, `repair_report_format` rebuilds it from what the report
+already says, and the runner logs every repair as a "report format repaired"
+progress entry:
+
+- the latest checkpoint block is kept as the single canonical block at the top,
+  and earlier interim checkpoint blocks (for example a repeated Turn-0
+  checkpoint) are dropped;
+- heading, quote, bold/italic/backtick decoration and up to three spaces of
+  indentation on control lines are removed, and `End Checkpoint`, `checkpoint:`
+  and similar spellings are recognized;
+- bulleted, bolded or indented field lines are read, stray lines inside the
+  block move to the body, an unterminated block is closed, and missing or empty
+  fields get explicit runner placeholders (`not reported`, `unavailable`);
+- `new_results` is put into canonical form (`none` → `NONE`, `new:` → `NEW:`,
+  unprefixed text → `NEW: ...`);
+- verdict lines in any case, decorated, padded, with a trailing period or CR,
+  or not on the last line, are canonicalized and the last one is moved to the
+  end (conflicting verdict lines use the last one, with a logged note).
+
+Repair never invents protocol content: a report with no checkpoint block, no
+verdict line, or a trailing unclosed code fence is left unrepaired and goes to
+validation and bounded same-session recovery. Lines indented four or more
+spaces (indented code) and fenced lines are never treated as controls. The
+validator itself stays strict on the canonical form. `tentative_verdict` remains a required
 non-empty free-form field. Inside backtick or tilde code fences, examples
 of checkpoints, verdicts and Danger Pass findings have no protocol effect.
 The final vote must be outside any fence. Code can be a substantive answer

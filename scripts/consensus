@@ -2634,9 +2634,210 @@ def report_body(text):
     return text
 
 
-def normalize_report(text):
-    """Tolerate CRLF endings and blank lines before the checkpoint, nothing else."""
+def _basic_normalize(text):
+    """CRLF endings and blank lines before the checkpoint."""
     return re.sub(r"\A(?:[ \t]*\n)+", "", _normalize_crlf(text))
+
+
+_CONTROL_INDENT_RE = re.compile(r"^( {0,3})(?! )")
+_FIELD_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?[ \t]*([A-Za-z][A-Za-z _-]*?)[ \t]*"
+    r"(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(.*?)[ \t]*$"
+)
+
+
+def _bare_control(line):
+    """Strip heading, quote and emphasis decoration from a possible control line."""
+    if line.startswith(("    ", "\t")):
+        return None  # Indented code is never a control line.
+    s = line.strip()
+    s = re.sub(r"^#{1,6}[ \t]+", "", s)
+    s = re.sub(r"^(?:>[ \t]*)+", "", s)
+    previous = None
+    while s != previous:
+        previous = s
+        s = s.strip()
+        for mark in ("**", "__", "`", "*", "_"):
+            if len(s) > 2 * len(mark) and s.startswith(mark) and s.endswith(mark):
+                s = s[len(mark):-len(mark)]
+    return s.strip()
+
+
+def _control_kind(line):
+    bare = _bare_control(line)
+    if bare is None:
+        return None, None
+    if re.fullmatch(r"(?i)checkpoint[ \t]*:?", bare):
+        return "start", None
+    if re.fullmatch(r"(?i)end[ \t_-]*checkpoint[ \t]*:?", bare):
+        return "end", None
+    match = re.fullmatch(
+        r"(?i)(?:final[ \t]+)?verdict[ \t]*[:\-–—][ \t]*(?:\*\*|__|`)?[ \t]*"
+        r"(agree|disagree)[ \t]*(?:\*\*|__|`)?[ \t]*\.?", bare)
+    if match:
+        return "verdict", match.group(1).upper()
+    return None, None
+
+
+def _field_of(line):
+    match = _FIELD_LINE_RE.match(line)
+    if not match:
+        return None, None
+    key = re.sub(r"[ \t-]+", "_", match.group(1).strip().lower())
+    if key not in CHECKPOINT_FIELDS:
+        return None, None
+    value = re.sub(r"^(?:\*\*|__)|(?:\*\*|__)$", "", match.group(2)).strip()
+    return key, value
+
+
+def _canonical_new_results(value):
+    v = value.strip()
+    match = re.match(r"(?i)none\b[ \t]*[:.\-–—]?[ \t]*(.*)$", v)
+    if match:
+        rest = match.group(1).strip()
+        return "NONE: " + rest if rest else "NONE"
+    match = re.match(r"(?i)new\b[ \t]*[:.\-–—]?[ \t]*(.*)$", v)
+    if match:
+        rest = match.group(1).strip()
+        return "NEW: " + (rest or "not specified")
+    return "NEW: " + v if v else "NEW: not reported (runner-supplied)"
+
+
+def repair_report_format(text):
+    """Deterministically repair report *formatting*, never its content.
+
+    Returns (repaired_text, notes). A report that already validates is returned
+    unchanged with no notes. Otherwise the report is rebuilt from what it
+    already says: the latest checkpoint block (decorated, indented, bulleted,
+    unterminated or misplaced blocks included) becomes the single canonical
+    block at the top, earlier interim checkpoint blocks are dropped, missing or
+    empty checkpoint fields are filled with explicit runner placeholders,
+    new_results is put into canonical NEW:/NONE form, and the (last) verdict
+    line is canonicalized and moved to the end. A report with no verdict at all
+    is left without one, because agreement cannot be inferred from formatting.
+    """
+    basic = _basic_normalize(text)
+    try:
+        validate_report(basic)
+        return basic, []
+    except ReportTooLong:
+        return basic, []
+    except (InvalidReport, ValueError):
+        pass
+    lines = _lf_lines(basic)
+    annotated = list(_iter_fence_annotated(lines))
+    if annotated and annotated[-1][2] and not annotated[-1][3]:
+        # The report ends inside an unclosed code fence: which lines are
+        # examples and which are controls is ambiguous, so do not guess.
+        return basic, []
+    notes = []
+    blocks = []  # (start, end_exclusive, fields, stray_lines)
+    verdicts = []  # (index, value)
+    consumed = set()
+    i = 0
+    while i < len(annotated):
+        index, line, in_fence, _ = annotated[i]
+        kind, value = (None, None) if in_fence else _control_kind(line)
+        if kind == "verdict":
+            verdicts.append((index, value))
+            i += 1
+            continue
+        if kind != "start":
+            i += 1
+            continue
+        fields, strays, j, terminated = {}, [], i + 1, False
+        while j < len(annotated):
+            jindex, jline, jfence, _ = annotated[j]
+            jkind, _ = (None, None) if jfence else _control_kind(jline)
+            if jkind == "end":
+                terminated = True
+                j += 1
+                break
+            if jkind in ("start", "verdict"):
+                break
+            key, val = (None, None) if jfence else _field_of(jline)
+            if key:
+                fields[key] = val
+                j += 1
+                continue
+            if not jline.strip():
+                if fields and all(f in fields for f in CHECKPOINT_FIELDS):
+                    break
+                j += 1
+                continue
+            if not terminated and fields:
+                break  # Unterminated block ends at the first non-field line.
+            strays.append(jline)
+            j += 1
+        if fields or terminated:
+            blocks.append((index, annotated[j - 1][0] + 1 if j > i else index + 1, fields, strays))
+            consumed.update(range(index, annotated[j - 1][0] + 1 if j > i else index + 1))
+            if not terminated:
+                notes.append("unterminated checkpoint block closed")
+        i = max(j, i + 1)
+    if not blocks:
+        # A report with no checkpoint at all omits protocol content (progress
+        # state), not formatting: leave it to validation and bounded recovery
+        # so a checkpoint-free report can never count toward convergence.
+        return basic, []
+    if len(blocks) > 1:
+        notes.append(f"kept the latest of {len(blocks)} checkpoint blocks")
+    chosen = dict(blocks[-1][2]) if blocks else {}
+    strays = list(blocks[-1][3]) if blocks else []
+    if strays:
+        notes.append("moved stray lines out of the checkpoint block")
+    verdict = None
+    if verdicts:
+        values = {v for _, v in verdicts}
+        verdict = verdicts[-1][1]
+        if len(values) > 1:
+            notes.append("conflicting verdict lines; used the last one")
+    for index, _ in verdicts:
+        consumed.add(index)
+    placeholder = {
+        "elapsed": "not reported",
+        "tentative_verdict": verdict or "not reported",
+        "new_results": "NEW: not reported (runner-supplied)",
+        "current_obstruction": "not reported",
+        "next_bounded_step": "not reported",
+        "token_cost": "unavailable",
+    }
+    missing = [f for f in CHECKPOINT_FIELDS if not chosen.get(f)]
+    if missing and blocks:
+        notes.append("filled missing checkpoint field(s): " + ", ".join(missing))
+    for field in missing:
+        chosen[field] = placeholder[field]
+    canonical = _canonical_new_results(chosen["new_results"])
+    if canonical != chosen["new_results"]:
+        notes.append("canonicalized new_results")
+    chosen["new_results"] = canonical
+    body_lines = strays + [line for index, line in enumerate(lines) if index not in consumed]
+    while body_lines and not body_lines[0].strip():
+        body_lines.pop(0)
+    while body_lines and not body_lines[-1].strip():
+        body_lines.pop()
+    out = (["CHECKPOINT"] + [f"{f}: {chosen[f]}" for f in CHECKPOINT_FIELDS]
+           + ["END CHECKPOINT", ""] + body_lines)
+    if verdict:
+        out.append(f"VERDICT: {verdict}")
+    repaired = "\n".join(out)
+    if repaired != basic and not notes:
+        notes.append("canonicalized checkpoint/verdict formatting")
+    return repaired, notes
+
+
+def normalize_report(text, repairs=None):
+    """Normalize a report and repair purely formatting problems.
+
+    Formatting never causes a rejection by itself: see repair_report_format.
+    Content problems (no verdict, no substantive answer, oversize, missing
+    Danger Pass verdict lines) are still left for validate_report and bounded
+    same-session recovery. Repair notes are appended to ``repairs`` if given.
+    """
+    repaired, notes = repair_report_format(text)
+    if repairs is not None:
+        repairs.extend(notes)
+    return repaired
 
 
 # Syntactic Danger Pass verdict-line matchers (single LF line only; rejects prose
@@ -3721,7 +3922,10 @@ def _main(locks):
                     recovery=recovery, prior_error=prior_error,
                     call_kind="blind_pin",
                 )
-                answer = normalize_report(answer)
+                repairs = []
+                answer = normalize_report(answer, repairs)
+                if repairs:
+                    append_progress(who + " blind-pin report format repaired", "; ".join(repairs))
                 cp, verdict = validate_report(answer, danger_pass=danger_pass)
                 check_shutdown()
                 monitor.observe(cp)
@@ -3806,7 +4010,10 @@ def _main(locks):
                     recovery=recovery, prior_error=prior_error,
                     call_kind="research",
                 )
-                answer = normalize_report(answer)
+                repairs = []
+                answer = normalize_report(answer, repairs)
+                if repairs:
+                    append_progress(who + " report format repaired", "; ".join(repairs))
                 cp, verdict = validate_report(answer, danger_pass=danger_pass)
                 check_shutdown()
                 monitor.observe(cp)
@@ -3937,7 +4144,10 @@ def _main(locks):
                     checkpoint_report=lambda cp: append_progress("Synthesis semantic checkpoint", json.dumps(cp)),
                     subagents=0, recovery=False, call_kind="synthesis",
                 )
-                final_answer = normalize_report(final_answer)
+                repairs = []
+                final_answer = normalize_report(final_answer, repairs)
+                if repairs:
+                    append_progress("Synthesis report format repaired", "; ".join(repairs))
                 synth_cp, _ = validate_report(final_answer, synthesis=True, danger_pass=danger_pass)
                 check_shutdown()
                 synth_monitor.observe(synth_cp)
@@ -3987,7 +4197,10 @@ def _main(locks):
                         checkpoint_report=lambda cp: append_progress("Synthesis recovery checkpoint", json.dumps(cp)),
                         subagents=0, recovery=True, prior_error=e, call_kind="synthesis",
                     )
-                    final_answer = normalize_report(final_answer)
+                    repairs = []
+                    final_answer = normalize_report(final_answer, repairs)
+                    if repairs:
+                        append_progress("Synthesis recovery report format repaired", "; ".join(repairs))
                     synth_cp, _ = validate_report(final_answer, synthesis=True, danger_pass=danger_pass)
                     check_shutdown()
                     synth_monitor.observe(synth_cp)
@@ -4090,7 +4303,10 @@ def _main(locks):
                             subagents=0, recovery=False, call_kind="cold_reader",
                             journal_path=cold_reader_journal,
                         )
-                        cold_raw = normalize_report(cold_raw)
+                        repairs = []
+                        cold_raw = normalize_report(cold_raw, repairs)
+                        if repairs:
+                            append_progress("Cold reader report format repaired", "; ".join(repairs))
                         cold_cp, cold_verdict = validate_report(cold_raw, danger_pass=danger_pass)
                         check_shutdown()
                         cold_monitor.observe(cold_cp)
@@ -4158,7 +4374,10 @@ def _main(locks):
                             subagents=0, recovery=True, prior_error=first_error, call_kind="cold_reader",
                             journal_path=cold_reader_journal,
                         )
-                        cold_raw = normalize_report(cold_raw)
+                        repairs = []
+                        cold_raw = normalize_report(cold_raw, repairs)
+                        if repairs:
+                            append_progress("Cold reader recovery report format repaired", "; ".join(repairs))
                         cold_cp, cold_verdict = validate_report(cold_raw, synthesis=False, danger_pass=danger_pass)
                         check_shutdown()
                         cold_monitor.observe(cold_cp)
