@@ -1280,6 +1280,22 @@ class CodexErrorEventTests(RunnerCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self.run_events(events, raw=raw), report())
 
+    def test_only_unresolved_provider_rejections_signal_unavailability(self):
+        rejection = {"type": "error", "message": "Model is at capacity"}
+        with self.assertRaises(self.runner.ProviderUnavailable):
+            self.run_events([self.STARTED, rejection], raw=False)
+        self.assertEqual(self.run_events([self.STARTED, rejection, self.MESSAGE,
+                                         {"type": "turn.completed"}], raw=False), report())
+        for error in (self.runner.InvalidReport("model not supported"),
+                      FileNotFoundError(2, "no file", "/tmp/log.jsonl"),
+                      self.runner.ProviderSignaled("signal"),
+                      RuntimeError("two consecutive missed semantic checkpoint deadlines")):
+            self.assertIsNone(self.runner.reader_unavailable(error, "Codex"))
+        for detail in ("The model gpt-6.3-astra is not supported on this account",
+                       "unsupported reasoning effort 'ultra'", "Not logged in", "quota exceeded"):
+            error = self.runner.provider_exit_error("codex", 1, detail)
+            self.assertTrue(self.runner.reader_unavailable(error, "Codex"), detail)
+
     def test_error_without_a_later_completion_is_terminal(self):
         for events in (
             [self.STARTED, self.MESSAGE, self.RETRY],

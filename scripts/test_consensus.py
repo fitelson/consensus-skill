@@ -289,6 +289,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 
 if sys.argv[1:3] == ["login", "status"]:
     if os.environ.get("FAKE_CODEX_AUTH") == "unauthenticated":
@@ -304,7 +305,10 @@ is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREE
 is_cold_reader = "COLD READER AUDIT:" in prompt
 is_blind_pin = "BLIND PIN PHASE" in prompt
 is_danger_pass = "Danger Pass" in prompt
-print(json.dumps({"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000001"}), flush=True)
+thread_id = "00000000-0000-4000-8000-000000000001"
+if is_cold_reader:
+    thread_id = sys.argv[-2] if "resume" in sys.argv else str(uuid.uuid4())
+print(json.dumps({"type": "thread.started", "thread_id": thread_id}), flush=True)
 if mode == "activity":
     for _ in range(12):
         print(json.dumps({"type": "turn.started"}), flush=True)
@@ -314,6 +318,7 @@ if call_log:
     with open(call_log, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({
             "argv": sys.argv[1:],
+            "thread_id": thread_id,
             "prompt_length": len(prompt),
             "synthesis": is_synthesis,
             "cold_reader": is_cold_reader,
@@ -335,6 +340,14 @@ if call_log:
             "keep_disagree": "Keep the exact final line VERDICT: DISAGREE" in prompt,
             "creates_files": "write longer material to a project file" in prompt,
         }) + "\n")
+if is_cold_reader:
+    model = sys.argv[sys.argv.index("--model") + 1]
+    if mode == "cold_denied":
+        print("not logged in", file=sys.stderr)
+        raise SystemExit(1)
+    if mode == "astra_capacity" and model == "gpt-6.3-astra":
+        print(json.dumps({"type": "turn.failed", "error": {"message": "Model is at capacity"}}), flush=True)
+        raise SystemExit(1)
 pid_file = os.environ.get("FAKE_CODEX_PID_FILE")
 if pid_file:
     with open(pid_file, "w", encoding="utf-8") as handle:
@@ -380,6 +393,10 @@ with open(out, "w", encoding="utf-8") as handle:
             "new_results: NEW: cold read complete\ncurrent_obstruction: none\n"
             f"next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n{cr_body}\n{cr_verdict}\n"
         )
+        if mode == "cold_compress" and "resume" not in sys.argv:
+            report = report.replace(cr_verdict, "missing final verdict")
+        elif mode == "cold_compress" and "COMPRESSION ONLY" not in prompt:
+            report = report.replace(cr_body, "x" * 45000)
     if mode == "missing_checkpoint":
         report = "I endorse the answer.\nVERDICT: AGREE\n"
     if mode == "oversize_once" and "resume" not in sys.argv:
@@ -703,6 +720,84 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
         rows,
         transcript.read_text(encoding="utf-8") if (transcript := save).exists() else "",
     )
+
+
+def check_cold_reader_selection(root, fake_bin):
+    """Exercise the real Codex command line and distinguish votes from unavailability."""
+    def run(label, participants, mode="success", extra=(), reader_args=("--cold-reader",)):
+        log = root / f"{label}-codex.jsonl"
+        progress, _, transcript = run_case(
+            root, fake_bin, label, "synthesis_success", synthesize=True,
+            extra_args=["--participants", participants, *reader_args, *extra],
+            extra_env={"FAKE_CODEX_MODE": mode, "FAKE_CODEX_CALL_LOG": str(log)},
+        )
+        manifest = json.loads((root / f"{label}.progress.md.protocol.json").read_text())
+        calls = [json.loads(row) for row in log.read_text().splitlines()]
+        return calls, manifest, progress, transcript
+
+    def check_settings(call, model, effort):
+        argv = call["argv"]
+        assert argv[argv.index("--model") + 1] == model, argv
+        assert f'model_reasoning_effort="{effort}"' in argv, argv
+        if call["cold_reader"]:
+            assert "features.multi_agent=false" in argv
+            assert not call["sees_debate_transcript"] and not call["sees_peer_text"]
+            assert not call["sees_participant_journal_name"]
+
+    # The main Codex model can even synthesize. Neither role inherits the
+    # other's pins. A malformed cold report must recover in the Astra session.
+    calls, manifest, progress, transcript = run(
+        "astra-recovery", "claude,codex:custom-main:high", "cold_compress",
+        extra=("--synthesizer", "codex", "--subagents", "2"))
+    assert len(calls) == 5 and calls[1]["synthesis"], calls
+    for call in calls[:2]:
+        check_settings(call, "custom-main", "high")
+    for call in calls[2:]:
+        check_settings(call, "gpt-6.3-astra", "ultra")
+        assert call["thread_id"] == calls[2]["thread_id"] != calls[0]["thread_id"]
+    assert "resume" not in calls[2]["argv"] and calls[2]["sees_candidate"]
+    assert all("resume" in c["argv"] and not c["sees_candidate"] for c in calls[3:])
+    assert calls[-1]["compression"] and "Codex cold-reader recovered" in progress
+    assert manifest["model_selection"]["models"]["openai"]["model"] == "custom-main"
+    assert manifest["cold_reader_selection"]["model"] == "gpt-6.3-astra"
+    assert "Cold reader (Codex): gpt-6.3-astra/ultra" in transcript
+
+    # A valid dissent stands even when Codex did not debate.
+    calls, manifest, progress, transcript = run("astra-only", "claude,gemini", "cold_reader_disagree")
+    assert len(calls) == 1 and calls[0]["cold_reader"]
+    check_settings(calls[0], "gpt-6.3-astra", "ultra")
+    assert manifest["participants"] == ["Claude", "Gemini"]
+    assert "Cold reader audit (Codex, verdict: DISAGREE" in transcript
+    assert "Cold reader fallback" not in progress
+
+    # A failed Astra request may use the active Codex model, in a fresh thread.
+    calls, manifest, progress, transcript = run(
+        "astra-busy", "claude,codex:custom-main:high,gemini", "astra_capacity")
+    assert len(calls) == 3
+    check_settings(calls[1], "gpt-6.3-astra", "ultra")
+    check_settings(calls[2], "custom-main", "high")
+    assert calls[1]["thread_id"] != calls[2]["thread_id"]
+    assert "resume" not in calls[2]["argv"] and calls[2]["sees_candidate"]
+    assert manifest["cold_reader_selection"]["model"] == "custom-main"
+    assert manifest["cold_reader_unavailable"][0]["model"] == "gpt-6.3-astra"
+    assert "Cold reader fallback" in progress and "Cold reader (Codex): custom-main/high" in transcript
+    assert "Cold reader audit (Codex, verdict: AGREE" in transcript
+
+    calls, manifest, progress, transcript = run(
+        "astra-denied", "claude,gemini:custom-gemini:high", "cold_denied")
+    assert len(calls) == 1 and manifest["cold_reader"] == "Gemini"
+    assert "Cold reader (Gemini): custom-gemini/high" in transcript
+    assert "Cold reader audit (Gemini, verdict: AGREE" in transcript
+
+    # An explicit provider selection is binding, including when unavailable.
+    calls, manifest, progress, transcript = run(
+        "cold-pinned", "claude,codex:custom-main:high", "cold_denied",
+        reader_args=("--cold-reader-provider", "codex"))
+    assert len(calls) == 2 and calls[-1]["cold_reader"]
+    for call in calls:
+        check_settings(call, "custom-main", "high")
+    assert "Cold reader fallback" not in progress
+    assert "Cold reader audit (Codex, verdict: FAILED" in transcript
 
 
 def main():
@@ -2035,8 +2130,8 @@ def main():
         assert "cold reader (Gemini):" in cr_save_text and "synthesis (Claude):" in cr_save_text
         assert "## Cold reader audit (Gemini, verdict: DISAGREE" in cr_save_text
 
-        # 4. --cold-reader auto (defaults to non-synthesizer Codex on claude,codex)
-        #    and cold-reader recovery on Gemini.
+        # 4. Astra is a role-specific default, independent of active participants.
+        check_cold_reader_selection(root, fake_bin)
         cr_auto_codex_log = root / "cr-auto-codex.jsonl"
         _, _, cr_auto_save_text = run_case(
             root,
@@ -2049,6 +2144,10 @@ def main():
         )
         cr_auto_progress = root / "cold-reader-auto.progress.md"
         cr_auto_calls = [json.loads(l) for l in cr_auto_codex_log.read_text().splitlines() if l]
+        assert "gpt-6.2-sol" in cr_auto_calls[0]["argv"]
+        assert 'model_reasoning_effort="xhigh"' in cr_auto_calls[0]["argv"]
+        assert "gpt-6.3-astra" in cr_auto_calls[-1]["argv"]
+        assert 'model_reasoning_effort="ultra"' in cr_auto_calls[-1]["argv"]
         assert cr_auto_calls[-1]["cold_reader"] is True
         assert cr_auto_calls[-1]["sees_candidate"] is True
         assert cr_auto_calls[-1]["sees_debate_transcript"] is False
@@ -2246,6 +2345,21 @@ def main():
             assert not missing_save.exists()
             assert not Path(str(missing_save) + ".progress.md").exists()
         empty_path_env = dict(os.environ, PATH="")
+        offline_plan = subprocess.run(
+            [sys.executable, str(RUNNER), "--resolve-models", "--cold-reader",
+             "--participants", "claude,codex:gpt-6.3-astra:ultra,gemini", "--first", "gemini"],
+            env=empty_path_env, capture_output=True, text=True, check=True, timeout=15)
+        choices = json.loads(offline_plan.stdout)["cold_reader_candidates"]
+        assert [c["provider"] for c in choices] == ["Codex", "Gemini", "Claude"]
+        assert choices[0]["model"] == "gpt-6.3-astra" and choices[0]["effort"] == "ultra"
+        bin_no_codex = root / "bin-no-codex"
+        write_hermetic_bin(bin_no_codex, names=("claude", "agy"))
+        progress, _, transcript = run_case(
+            root, bin_no_codex, "no-codex", "synthesis_success", synthesize=True,
+            extra_args=["--participants", "gemini,claude", "--synthesizer", "gemini", "--cold-reader"],
+            extra_env={"PATH": str(bin_no_codex)})
+        assert "Astra unavailable" in progress
+        assert "Cold reader audit (Claude, verdict: AGREE" in transcript
         for meta_flag in ("--resolve-models", "--list-providers"):
             meta_proc = subprocess.run(
                 [sys.executable, str(RUNNER), meta_flag], env=empty_path_env,

@@ -55,6 +55,8 @@ PARTICIPANT_COLORS = {"Claude": CLAUDE_COL, "Codex": CODEX_COL, "Gemini": GEMINI
 # Freeze the requested defaults; explicit environment pins override per run.
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_COLD_READER_MODEL = "gpt-6.3-astra"
+DEFAULT_COLD_READER_EFFORT = "ultra"
 DEFAULT_GEMINI_MODEL = "gemini-4-neon-xhigh"
 DEFAULT_GEMINI_EFFORT = "xhigh"
 CLAUDE_MODEL = os.environ.get("CONSENSUS_CLAUDE_MODEL") or DEFAULT_CLAUDE_MODEL
@@ -433,6 +435,24 @@ def resolve_models(overrides=None, override_source="explicit CLI/interactive ove
     return {"resolved_at": datetime.now().isoformat(timespec="seconds"),
             "selection_policy": "Defaults: Opus 5.5, GPT 6.2 Sol, and Gemini 4 Neon; extra-high effort; explicit overrides honored",
             "models": selections}
+
+def cold_reader_candidates(participants, synthesizer, models, explicit=None):
+    """Freeze the audit choices separately from the participant model pins."""
+    def configured(who, source):
+        spec = models[MODEL_KEY_FOR_PARTICIPANT[who]]
+        return dict(provider=who, model=spec["model"], effort=spec["effort"], source=source)
+
+    if explicit:
+        return [configured(normalize_participant_name(explicit), "explicit provider")]
+    preferred = dict(provider="Codex", model=DEFAULT_COLD_READER_MODEL,
+                     effort=DEFAULT_COLD_READER_EFFORT, source="cold-reader default")
+    choices = [preferred]
+    for who in sorted(participants, key=lambda name: name == synthesizer):
+        candidate = configured(who, "debate participant")
+        if any(candidate[k] != preferred[k] for k in ("provider", "model", "effort")):
+            choices.append(candidate)
+    return choices
+
 
 CLAUDE_REPORT_DEADLINE = 600  # shared stream-activity interval, not semantic checkpoints
 CLAUDE_TRANCHE_THINK = 42000  # max extended-thinking tokens in one Claude turn (per turn)
@@ -1030,6 +1050,45 @@ class ProviderSignaled(RuntimeError):
     """A provider process died from a termination signal."""
 
 
+class ProviderUnavailable(RuntimeError):
+    """A CLI rejected access to a model or could not serve the request."""
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
+def reader_unavailable(error, who):
+    """Only an undeliverable initial audit may move to another reader."""
+    if isinstance(error, ProviderUnavailable):
+        return error.reason
+    if isinstance(error, PromptTooLarge):
+        return "prompt exceeds delivery limit"
+    if isinstance(error, OSError) and error.filename == CLI_FOR_PARTICIPANT[who]:
+        return "provider CLI unavailable"
+    return None
+
+
+def availability_reason(detail):
+    """Classify provider diagnostics only, never model answers or validation errors."""
+    for reason, pattern in (
+        ("capacity or quota", r"at capacity|overloaded|capacity (?:limit|exceeded)|high demand|"
+                              r"rate[_ -]?limit|quota|usage limit|too many requests|\b429\b"),
+        ("access denied", r"not (?:logged|signed) in|unauthenticated|unauthorized|authentication "
+                          r"(?:required|failed)|please (?:log|sign) in|access denied|do not have access|"
+                          r"does not have access|\b(?:401|403)\b"),
+        ("model or effort unavailable", r"unsupported (?:model|reasoning|effort)|unknown model|"
+                                         r"model[_ ]not[_ ]found|(?:model|astra|effort|ultra).*?"
+                                         r"(?:not (?:available|supported|allowed|enabled|found)|"
+                                         r"unavailable|does not exist|invalid|does not support)|"
+                                         r"invalid (?:model|effort|value.*ultra)"),
+        ("service unavailable", r"service unavailable|\b503\b"),
+    ):
+        if re.search(pattern, detail, re.IGNORECASE):
+            return reason
+    return None
+
+
 # Termination signals only latch this flag. Raising asynchronously from a
 # handler can land inside queue/threading lock internals and surface as an
 # unrelated RuntimeError ("release unlocked lock"), which the turn loop would
@@ -1097,6 +1156,9 @@ def provider_exit_error(provider, code, detail=""):
         return ProviderSignaled(f"{provider} exited with status {code} (signal)")
     # The CLI's own last words (bad model, auth, unknown flag) explain the exit.
     detail = " ".join((detail or "").split())[-300:]
+    reason = availability_reason(detail)
+    if reason:
+        return ProviderUnavailable(f"{provider} exited with status {code}: {detail}", reason)
     return RuntimeError(f"{provider} exited with status {code}" + (": " + detail if detail else ""))
 
 
@@ -1858,6 +1920,7 @@ class StreamObserver:
         self.thinking = ""
         self.terminal_error = False
         self.pending_error = False
+        self.unavailable = None
         self.saw_event = False
         self.error_detail = ""
         self.claude_last_text = ""
@@ -2062,6 +2125,11 @@ class StreamObserver:
         else:
             if kind not in {"error", "turn.failed", "turn.completed", "thread.started", "item.completed"}:
                 return
+            if kind in {"error", "turn.failed"}:
+                error = event.get("error", event)
+                message = error.get("message") if isinstance(error, dict) else error
+                if isinstance(message, str):
+                    self.unavailable = availability_reason(message[:2000]) or self.unavailable
             if kind == "turn.failed":
                 self.terminal_error = True
             elif kind == "error":
@@ -2070,6 +2138,8 @@ class StreamObserver:
                 self.pending_error = True
             elif kind == "turn.completed":
                 self.pending_error = False
+                if not self.terminal_error:
+                    self.unavailable = None
                 self.terminal_record = {"type": "turn.completed"}
             elif kind == "thread.started" and self.session is not None:
                 value = event.get("thread_id")
@@ -2351,15 +2421,15 @@ def failure_summary(error, limit=2000):
 
 def run_codex(prompt, *, session=None, timeout=None, stream_journal=None,
               semantic_monitor=None, checkpoint_event=None, checkpoint_report=None,
-              session_started=None, subagents=0):
+              session_started=None, subagents=0, model=None, effort=None):
     """Stream and resume Codex under the same protocol as Claude."""
     session = session if session is not None else {}
     with tempfile.NamedTemporaryFile(mode="r", suffix=".txt", delete=True) as out:
         cmd = ["codex", "exec"]
         if session.get("id"):
             cmd.append("resume")
-        cmd.extend(["--skip-git-repo-check", "--json", "--model", CODEX_MODEL,
-                    "--config", f'model_reasoning_effort="{CODEX_REASONING_EFFORT}"',
+        cmd.extend(["--skip-git-repo-check", "--json", "--model", model or CODEX_MODEL,
+                    "--config", f'model_reasoning_effort="{effort or CODEX_REASONING_EFFORT}"',
                     "-o", out.name])
         if subagents > 0:
             # Codex enforces the concurrency cap itself; sub-agents inherit the
@@ -2383,6 +2453,9 @@ def run_codex(prompt, *, session=None, timeout=None, stream_journal=None,
             capture_output=False,
         )
         check_shutdown()
+        if observer.unavailable and code >= 0 and code not in SIGNALED_EXIT_CODES:
+            raise ProviderUnavailable(f"Codex reported terminal failure: {observer.unavailable}",
+                                      observer.unavailable)
         if code:
             raise provider_exit_error("codex", code, stderr)
         stdout = stdout or observer.collected_stdout()
@@ -2470,6 +2543,9 @@ def gemini_answer(stdout):
                 detail = res.get("error") if isinstance(res.get("error"), str) else ""
                 detail = " ".join(detail.split())[:300]
                 msg = f"Gemini reported terminal failure ({status or 'unknown'})"
+                reason = availability_reason(detail)
+                if reason:
+                    raise ProviderUnavailable(msg + ": " + detail, reason)
                 raise RuntimeError(msg + (": " + detail if detail else ""))
             if not terminal:
                 terminal = True
@@ -2850,12 +2926,13 @@ def _main(locks):
                     help="adversarial falsification mode: implies --blind-pins, hashes "
                          "every --context file, and requires explicit CLEAR/FIX/BLOCKS verdicts")
     ap.add_argument("--cold-reader", action="store_true",
-                    help="after consensus, run an isolated cold-reader audit with no debate "
-                         "transcript (defaults to a non-synthesizer participant)")
+                    help=f"after synthesis, request an isolated {DEFAULT_COLD_READER_MODEL}/"
+                         f"{DEFAULT_COLD_READER_EFFORT} audit, falling back to an available "
+                         "debate model if unavailable (non-synthesizers first)")
     ap.add_argument("--cold-reader-provider", choices=("claude", "codex", "gemini", "agy"),
                     default=None,
-                    help="provider for the isolated cold-reader audit (implies --cold-reader; "
-                         "may be a third provider outside --participants)")
+                    help="pin the audit to this provider's configured model and effort "
+                         "(implies --cold-reader, disables automatic selection)")
     args = ap.parse_args()
 
     if args.list_providers and args.resolve_models:
@@ -2918,18 +2995,10 @@ def _main(locks):
         except ValueError as error:
             ap.error(str(error))
 
-    if args.resolve_models:
-        try:
-            model_selection = resolve_models(cli_overrides, override_source)
-        except (OSError, ValueError) as error:
-            ap.error(f"cannot resolve models: {error}. No debate started. "
-                     "Check official documentation or set explicit CONSENSUS model pins.")
-        print(json.dumps(model_selection, indent=2))
-        return
-
-    question = " ".join(args.question).strip() or (
-        sys.stdin.read().strip() if not sys.stdin.isatty() else "")
-    if not question:
+    question = " ".join(args.question).strip()
+    if not args.resolve_models and not question and not sys.stdin.isatty():
+        question = sys.stdin.read().strip()
+    if not args.resolve_models and not question:
         ap.error("no question given (pass as argument or via stdin)")
 
     should_prompt = (
@@ -2942,7 +3011,7 @@ def _main(locks):
             and sys.stdout.isatty()
         )
     )
-    if should_prompt:
+    if should_prompt and not args.resolve_models:
         subscriptions = detect_subscriptions()
         try:
             if sys.stdin.isatty():
@@ -2979,13 +3048,8 @@ def _main(locks):
 
     danger_pass = bool(args.danger_pass)
     blind_pins = bool(args.blind_pins or danger_pass)
-    if args.cold_reader_provider is not None:
-        cold_reader = normalize_participant_name(args.cold_reader_provider)
-    elif args.cold_reader:
-        cold_reader = next((p for p in participants if p != synthesizer), participants[-1])
-    else:
-        cold_reader = None
-    if cold_reader and args.no_synthesize:
+    want_reader = args.cold_reader or args.cold_reader_provider is not None
+    if want_reader and args.no_synthesize:
         ap.error("--cold-reader cannot be combined with --no-synthesize: raw agreed turns carry "
                  "participant attributions and debate references that break cold-reader isolation")
 
@@ -2995,6 +3059,22 @@ def _main(locks):
         ap.error(f"cannot resolve models: {error}. No debate started. "
                  "Check official documentation or set explicit CONSENSUS model pins.")
     models_map = model_selection["models"]
+    readers = []
+    if want_reader:
+        readers = cold_reader_candidates(participants, synthesizer, models_map, args.cold_reader_provider)
+        model_selection["cold_reader_candidates"] = readers
+    if args.resolve_models:
+        print(json.dumps(model_selection, indent=2))
+        return
+
+    # Optional Astra must never prevent a debate without Codex from starting.
+    # Required participants and explicit readers still get strict CLI checks.
+    unavailable_readers = []
+    if readers and not args.cold_reader_provider and "Codex" not in participants and not shutil.which("codex"):
+        unavailable_readers.append(dict(readers[0], reason="codex CLI not found on PATH"))
+        readers = readers[1:]
+    reader = readers[0] if readers else None
+    cold_reader = reader["provider"] if reader else None
     if "claude" in models_map:
         CLAUDE_MODEL = models_map["claude"]["model"]
         CLAUDE_EFFORT = models_map["claude"].get("effort", CLAUDE_EFFORT)
@@ -3140,7 +3220,7 @@ def _main(locks):
                 has_context=bool(context_hashes),
             )
             check_gemini_prompt_size(probe_synth, stage="synthesis preflight")
-        if cold_reader == "Gemini":
+        if cold_reader == "Gemini" and args.cold_reader_provider:
             probe_cold = build_cold_reader_prompt(
                 question, candidate="", context=context, recovery=False,
                 fence_notice=cold_fence_notice, danger_pass=danger_pass,
@@ -3189,10 +3269,18 @@ def _main(locks):
         return GEMINI_TIMEOUT
 
     models_summary = "; ".join(f"{who} {model_label_for(who)}" for who in participants)
-    models_md = "; ".join(f"{who}: {model_label_for(who)}" for who in participants)
-    if cold_reader and cold_reader not in participants:
-        models_summary += f"; Cold reader ({cold_reader}) {model_label_for(cold_reader)}"
-        models_md += f"; Cold reader ({cold_reader}): {model_label_for(cold_reader)}"
+
+    def reader_label(choice):
+        who = choice["provider"]
+        label = (f"{choice['model']}/{choice['effort']}" if who == "Codex"
+                 else model_label_for(who))
+        return f"Cold reader ({who}): {label}"
+
+    def models_markdown():
+        labels = [f"{who}: {model_label_for(who)}" for who in participants]
+        if reader:
+            labels.append(reader_label(reader))
+        return "; ".join(labels)
     caps_summary = ", ".join(f"{who} {timeout_for(who)}s" for who in participants)
 
     print(f"{SYS_COL}{BOLD}Question:{RESET} {question}")
@@ -3207,7 +3295,9 @@ def _main(locks):
         mode_note = "Danger Pass (blind Turn-0 pins + CLEAR/FIX/BLOCKS verdicts)" if danger_pass else "Blind Turn-0 pins enabled"
         print(f"{SYS_COL}Mode: {mode_note}.{RESET}")
     if cold_reader:
-        print(f"{SYS_COL}Cold reader: {cold_reader} (isolated session, no debate transcript).{RESET}")
+        if unavailable_readers:
+            print(f"{SYS_COL}Astra unavailable: {unavailable_readers[0]['reason']}.{RESET}")
+        print(f"{SYS_COL}{reader_label(reader)} (isolated session, no debate transcript).{RESET}")
     if SUBAGENTS:
         print(f"{SYS_COL}Sub-agents: up to {SUBAGENTS} at a time per participant "
               f"research turn.{RESET}")
@@ -3277,6 +3367,8 @@ def _main(locks):
     if context_hash_status is not None:
         manifest["context_hash_status"] = context_hash_status
     if cold_reader:
+        manifest["cold_reader_selection"] = reader
+        manifest["cold_reader_unavailable"] = unavailable_readers
         manifest["cold_reader_isolation"] = (
             "fresh session; runner withholds debate transcript, blind pins, and peer "
             "identities; runner artifact paths and native provider stores fenced by prompt "
@@ -3297,7 +3389,9 @@ def _main(locks):
         if blind_pins:
             progress.write(f"Blind Turn-0 pins: enabled (danger_pass={'yes' if danger_pass else 'no'}).\n\n")
         if cold_reader:
-            progress.write(f"Cold reader: {cold_reader} (isolated session, no debate transcript).\n\n")
+            if unavailable_readers:
+                progress.write(f"Astra unavailable: {unavailable_readers[0]['reason']}. Using a debate participant.\n\n")
+            progress.write(f"{reader_label(reader)} (isolated session, no debate transcript).\n\n")
         if artifacts_in_audited_tree:
             progress.write(
                 "Warning: runner artifacts are placed inside the audited workspace or context "
@@ -3329,15 +3423,18 @@ def _main(locks):
             }) + "\n")
             work.flush()
             os.fsync(work.fileno())
-    if cold_reader_journal:
+    def start_reader_journal():
         with private_open(cold_reader_journal) as work:
             work.write(json.dumps({
                 "type": "consensus_stream_journal", "participant": cold_reader,
+                "model": reader["model"], "effort": reader["effort"],
                 "role": "cold_reader",
                 "created": datetime.now().isoformat(timespec="seconds"),
             }) + "\n")
             work.flush()
             os.fsync(work.fileno())
+    if cold_reader_journal:
+        start_reader_journal()
     _fsync_directory(next(iter(work_paths.values())))
 
     def append_progress(label, body):
@@ -3381,7 +3478,7 @@ def _main(locks):
         pieces = [
             f"# Consensus debate — {datetime.now():%Y-%m-%d %H:%M}\n\n",
             f"## Question\n{question}\n\n",
-            f"## Models\n{models_md}\n\n",
+            f"## Models\n{models_markdown()}\n\n",
             f"## Outcome\n{outcome}\n\n",
         ]
         if context_hashes and (danger_pass or blind_pins):
@@ -3524,13 +3621,15 @@ def _main(locks):
             )
             return thinking, answer
         if who == "Codex":
+            audit_settings = ({"model": reader["model"], "effort": reader["effort"]}
+                              if call_kind == "cold_reader" else {})
             answer = run_codex(
                 prompt, session=state, timeout=deadline, stream_journal=journal_path,
                 semantic_monitor=monitor, checkpoint_event=activity_cb,
                 checkpoint_report=checkpoint_report,
                 session_started=lambda value: append_progress(
                     f"Codex {call_kind} session identified", "session_id: " + value),
-                subagents=subagents,
+                subagents=subagents, **audit_settings,
             )
             return "", answer
         answer = run_gemini(
@@ -3951,8 +4050,6 @@ def _main(locks):
                     write_snapshot("IN PROGRESS — CONSENSUS REACHED (COLD READER RUNNING)", final_answer)
                 except OSError as io_err:
                     print("Could not persist pre-cold-reader snapshot: " + failure_summary(io_err), file=sys.stderr)
-                cold_state = ({"id": str(uuid.uuid4()), "started": False}
-                              if cold_reader == "Claude" else {"id": None})
                 cold_monitor = CheckpointMonitor(CHECKPOINT_DEADLINE, on_miss=lambda misses: best_effort_progress(
                     "Cold reader semantic checkpoint deadline missed", f"consecutive_misses: {misses}/2"))
                 cold_prompt = build_cold_reader_prompt(
@@ -3961,42 +4058,55 @@ def _main(locks):
                     has_context=bool(context_hashes),
                 )
                 cold_started = time.perf_counter()
-                best_effort_progress(
-                    f"{cold_reader} cold-reader session started",
-                    f"session_id: {cold_state.get('id')}\n"
-                    f"stream_journal: {cold_reader_journal}\n"
-                    "isolation: fresh session; debate transcript and blind pins withheld; "
-                    "runner artifact paths and native provider stores fenced by prompt",
-                )
-                cold_raw = None
-                cold_verdict = None
                 first_error = None
-                try:
-                    _, cold_raw = run_provider_call(
-                        cold_reader, cold_prompt, state=cold_state,
-                        deadline=timeout_for(cold_reader), monitor=cold_monitor,
-                        checkpoint_report=lambda cp: best_effort_progress("Cold reader semantic checkpoint", json.dumps(cp)),
-                        subagents=0, recovery=False, call_kind="cold_reader",
-                        journal_path=cold_reader_journal,
-                    )
-                    cold_raw = normalize_report(cold_raw)
-                    cold_cp, cold_verdict = validate_report(cold_raw, synthesis=False, danger_pass=danger_pass)
-                    check_shutdown()
-                    cold_monitor.observe(cold_cp)
-                except KeyboardInterrupt:
-                    return finish_interrupted(
-                        "Run interrupted during cold reader audit",
-                        "INTERRUPTED DURING COLD READER",
-                        final=final_answer,
-                    )
-                except Exception as e:
-                    if termination_pending(e):
-                        return finish_interrupted(
-                            "Run interrupted during cold reader audit",
-                            "INTERRUPTED DURING COLD READER",
-                            final=final_answer,
+                for index, reader in enumerate(readers):
+                    cold_reader = reader["provider"]
+                    cold_state = ({"id": str(uuid.uuid4()), "started": False}
+                                  if cold_reader == "Claude" else {"id": None})
+                    try:
+                        check_shutdown()
+                        if index:
+                            previous = unavailable_readers[-1]
+                            notice = (f"{reader_label(previous)} unavailable ({previous['reason']}). "
+                                      f"Using {reader_label(reader)}.")
+                            print(notice, file=sys.stderr)
+                            best_effort_progress("Cold reader fallback", notice)
+                            manifest["cold_reader"] = cold_reader
+                            manifest["cold_reader_selection"] = reader
+                            publish(protocol_path, json.dumps(manifest, indent=2) + "\n")
+                            start_reader_journal()
+                        best_effort_progress(
+                            f"{cold_reader} cold-reader session started",
+                            f"{reader_label(reader)}\nsession_id: {cold_state.get('id')}\n"
+                            f"stream_journal: {cold_reader_journal}\n"
+                            "isolation: fresh session; debate transcript and blind pins withheld; "
+                            "runner artifact paths and native provider stores fenced by prompt",
                         )
-                    first_error = e
+                        _, cold_raw = run_provider_call(
+                            cold_reader, cold_prompt, state=cold_state,
+                            deadline=timeout_for(cold_reader), monitor=cold_monitor,
+                            checkpoint_report=lambda cp: best_effort_progress(
+                                "Cold reader semantic checkpoint", json.dumps(cp)),
+                            subagents=0, recovery=False, call_kind="cold_reader",
+                            journal_path=cold_reader_journal,
+                        )
+                        cold_raw = normalize_report(cold_raw)
+                        cold_cp, cold_verdict = validate_report(cold_raw, danger_pass=danger_pass)
+                        check_shutdown()
+                        cold_monitor.observe(cold_cp)
+                    except (KeyboardInterrupt, Exception) as e:
+                        if isinstance(e, KeyboardInterrupt) or termination_pending(e):
+                            return finish_interrupted(
+                                "Run interrupted during cold reader audit",
+                                "INTERRUPTED DURING COLD READER",
+                                final=final_answer,
+                            )
+                        reason = reader_unavailable(e, cold_reader)
+                        if reason and not cold_monitor.failed and index + 1 < len(readers):
+                            unavailable_readers.append(dict(reader, reason=reason))
+                            continue
+                        first_error = e
+                    break
 
                 if first_error is None:
                     cold_dur = time.perf_counter() - cold_started
@@ -4016,6 +4126,7 @@ def _main(locks):
                     if isinstance(first_error, PromptTooLarge):
                         print(failure_summary(first_error), file=sys.stderr)
                     recovery_label = ("prompt rejected before spawn" if isinstance(first_error, PromptTooLarge)
+                                      else "unavailable" if isinstance(first_error, ProviderUnavailable)
                                       else "requires recovery")
                     best_effort_progress(
                         f"{cold_reader} cold-reader {recovery_label}",
@@ -4030,7 +4141,7 @@ def _main(locks):
                     recovery_error = None
                     try:
                         check_shutdown()
-                        if isinstance(first_error, PromptTooLarge):
+                        if isinstance(first_error, (PromptTooLarge, ProviderUnavailable)):
                             raise first_error
                         if cold_monitor.failed or cold_monitor.misses >= 2:
                             raise RuntimeError(f"{cold_reader} cold reader missed two consecutive semantic checkpoint deadlines")

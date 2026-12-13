@@ -245,17 +245,17 @@ on the same line as the tag. Keep the final `VERDICT: AGREE` or
   `mismatched`, or `unchecked` status and omitting SHA-256 instructions when no
   `--context` is supplied), and requires at least one unfenced structured
   `CLEAR`, `FIX`, or `BLOCKS` verdict line per report.
-- `--cold-reader`: after consensus and synthesis, runs an isolated fresh session
-  (withholding debate transcript, blind pins, and peer identities; runner
-  artifacts and native provider stores fenced provider-neutrally by prompt;
-  defaults to a non-synthesizer participant). Incompatible with
-  `--no-synthesize`; skipped if synthesis falls back to peer-attributed agreed
-  turns. Cold-reader errors (including post-preflight spawn/journal `OSError`)
-  retain agreed synthesis, mark `FAILED`, and complete hash checks and terminal
-  sealing where I/O permits.
-- `--cold-reader-provider {claude,codex,gemini,agy}`: selects the cold-reader
-  provider (implies `--cold-reader`; may be a third provider outside
-  `--participants`).
+- `--cold-reader` asks Codex `gpt-6.3-astra` at `ultra` to audit a successful
+  synthesis, even if Codex did not debate. If unavailable, try the debate
+  models at their selected efforts in turn order, with the synthesizer last.
+  Each reader starts fresh with no sub-agents, peer identities, pins or
+  transcript. Prompt restrictions cover artifacts and native session stores.
+  Honor valid dissent. Report recovery stays with the same reader. A failed
+  audit preserves the synthesis. Incompatible with `--no-synthesize` and
+  skipped on synthesis fallback.
+- `--cold-reader-provider {claude,codex,gemini,agy}` implies `--cold-reader`
+  and pins the audit to that provider's configured model and effort, disabling
+  automatic selection. It may name a provider outside `--participants`.
 
 *(Credit: the blind Turn-0 pin, Danger Pass, and isolated cold-reader designs
 are adapted from Jacob Lettie and the Purity of Pure team's guide, Checkable by

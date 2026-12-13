@@ -42,7 +42,8 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    interactive TTY selection; `--pick` rejects `--no-prompt` and
    `--participants`) runs only when explicitly invoked or interactive, never
    during `--resolve-models` or non-interactive runs. Real runs verify required
-   active and cold-reader CLIs via `shutil.which` before reserving artifacts.
+   participant and explicitly pinned reader CLIs via `shutil.which` before
+   reserving artifacts. An optional missing Codex CLI skips Astra.
 2. Give all active participants (2 or 3) stable research sessions. Resume those
    sessions for normal bounded tranches as well as recovery; synthesis has its
    own stable session (Claude if participating, else the first participant,
@@ -190,6 +191,11 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
       Reserve `.pins.json` and `.cold-reader-stream.jsonl` in the disjoint
       artifact namespace when active; warn when artifacts sit inside an audited
       git repo or `--context` directory.
+      Bare `--cold-reader` prefers `gpt-6.3-astra` at `ultra`. If unavailable,
+      use the frozen debate models in turn order, with the synthesizer last.
+      Record the effective choice and any fallback. A provider pin disables
+      substitution. Dissent, invalid reports and the semantic stop latch never
+      trigger a switch. Recovery and compression preserve the selected reader.
 
 Native delegation controls and artifact fences do not isolate ordinary
 shell/MCP access or act as an OS filesystem sandbox. Recursive model calls,

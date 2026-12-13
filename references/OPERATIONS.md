@@ -52,8 +52,10 @@ supports `flock`. Other tools can ignore advisory locks. Do not move or
 replace files while a run is using them.
 
 Before reserving artifacts for a debate, the runner checks that all participant
-and cold-reader CLIs are available on `PATH`. A missing binary gives exit 2
-and leaves no empty files. The two metadata commands are mutually exclusive.
+and explicitly selected cold-reader CLIs are available on `PATH`. A missing
+required binary gives exit 2 and leaves no empty files. If Codex is optional
+and absent, automatic selection starts with a debate participant.
+The two metadata commands are mutually exclusive.
 Only `--list-providers` probes subscriptions.
 
 If the final transcript or terminal progress entry cannot be written, the
@@ -397,9 +399,7 @@ changing Protocol 3 durability, checkpointing, or recovery semantics:
   consensus and a successful synthesis (incompatible with `--no-synthesize`, and
   skipped with an explicit `SKIPPED` audit entry if synthesis fails and falls
   back to peer-attributed `agreed_turns()`), launches a fresh isolated session
-  (default: first participant other than the synthesizer; or an explicit provider
-  including a third provider outside `--participants`, which is also recorded in
-  `## Models`) streaming into its own private `.cold-reader-stream.jsonl`
+  streaming into its own private `.cold-reader-stream.jsonl`
   journal with `subagents=0`. It receives only the original question,
   `--context` documents, candidate synthesis, and a provider-neutral prompt
   fence listing runner artifacts (`.*-stream.jsonl` wildcard, never participant
@@ -407,13 +407,43 @@ changing Protocol 3 durability, checkpointing, or recovery semantics:
   `~/.gemini/`); debate transcript, blind pins, and peer identities are
   withheld. Isolation is prompt- and session-enforced (not an OS filesystem
   sandbox, and candidate synthesis text is still model-written). If consensus is
-  not reached, the cold reader is skipped. Any ordinary cold-reader failure on
-  either attempt (including post-preflight `OSError` spawn or journal failures
-  and the two-miss semantic latch) records `FAILED` without discarding the
+  not reached, the cold reader is skipped. An unrecovered cold-reader failure
+  records `FAILED` without discarding the
   agreed synthesis and still completes Danger Pass hash re-verification and
   `seal_completion()` where I/O permits; interruptions during cold reading
   preserve the agreed answer and record `unchecked` hash status in the saved
   snapshot.
+
+### Automatic cold-reader selection
+
+Bare `--cold-reader` prefers Codex `gpt-6.3-astra` with `ultra` reasoning,
+independently of research and synthesis pins. This can add Codex to the audit
+even when only Claude and Gemini debated. The actual audit request checks
+service availability without a separate paid probe. A missing executable
+or a recognized terminal rejection for model support, effort, access, quota
+or capacity moves to the next choice. A successful Codex completion after a
+transient error still counts.
+
+Fallback uses only the participating models and their frozen efforts, in turn
+order with the synthesizer last. Identical Astra settings are tried once.
+Each new choice starts a fresh session and receives the same isolated prompt.
+The reader never sees the previous attempt. A Gemini prompt that exceeds the
+delivery limit skips that fallback. A valid `DISAGREE` ends the audit.
+Invalid report recovery and compression stay in the selected session.
+Cancellation, missed semantic deadlines and journal errors never authorize
+a different reader.
+
+`--cold-reader-provider` disables automatic selection and uses the named
+provider's configured model, including any per-run overrides. For example,
+`--cold-reader-provider codex` uses the configured Codex model, whose debate
+default is `gpt-6.2-sol` at `xhigh`.
+
+`--resolve-models --cold-reader` previews `cold_reader_candidates` without
+checking availability. The protocol manifest records the plan under
+`model_selection`, the effective `cold_reader_selection` and skipped choices
+under `cold_reader_unavailable`. The progress log records switches. A new
+journal header identifies each attempt in the private cold-reader stream.
+The transcript lists the effective reader separately from the participants.
 
 ## Report size and compression
 

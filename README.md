@@ -192,11 +192,15 @@ Run `consensus --help` for the complete CLI reference. Important options are:
   checks start-vs-end SHA-256 equality on regular `--context` files nonblocking
   (recording `matched`/`mismatched`/`unchecked` status), and requires unfenced
   structured `CLEAR`, `FIX`, or `BLOCKS` verdict lines;
-- `--cold-reader` / `--cold-reader-provider {claude,codex,gemini,agy}`: after
-  consensus and synthesis, runs an isolated fresh session (withholding the
-  debate transcript, blind pins, and peer identities; fencing runner artifacts
-  and native provider stores by prompt; incompatible with `--no-synthesize`) to
-  audit the final answer, retaining agreed synthesis if the cold reader fails.
+- `--cold-reader` requests a fresh audit from **Astra 6.3 Ultra**
+  (`gpt-6.3-astra`, `ultra`) after successful synthesis. If unavailable, the
+  runner tries the debate models in turn order with the synthesizer last.
+  A valid disagreement stands. A failed audit preserves the agreed answer.
+  This option is incompatible with `--no-synthesize`.
+- `--cold-reader-provider {claude,codex,gemini,agy}` pins the audit to one
+  provider's configured model and effort and disables automatic fallback.
+  Use `--resolve-models --cold-reader` with your participant list to preview
+  the planned order offline.
 
 The `--blind-pins`, `--danger-pass`, and `--cold-reader` options are adapted
 from ideas in Jacob Lettie and the Purity of Pure team's guide, *Checkable by
@@ -367,6 +371,11 @@ A run sends the question, supplied context, and accumulated debate transcript to
 all active configured providers (Claude, Codex, and/or Gemini via `agy`). Do not
 provide material that their services are not authorized to receive. Calls may
 consume paid model usage under the authenticated CLI accounts.
+
+With `--cold-reader`, Codex can receive the question, supplied documents and
+candidate synthesis even in a Claude–Gemini debate. Each audit uses a fresh
+session without the debate transcript, pins or peer identities. To keep the
+audit with a particular provider, use `--cold-reader-provider`.
 
 The debate permits all active participants to use ordinary tools—including local
 files, web research, code execution, proof assistants, and computer algebra—
