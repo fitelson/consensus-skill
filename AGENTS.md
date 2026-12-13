@@ -27,7 +27,11 @@ When changing the runner:
   peer waits/idle time; stop after two consecutive missed semantic deadlines,
   separate from the 600-second/five-silent-interval call cutoff;
 - retain the common 3600-second live-call cap and bounded 600-second recovery;
-- validate completed reports from all active participants and synthesis; N
+- preserve logged format repair before strict validation of completed pins,
+  turns, synthesis and cold reads. Keep live checkpoint monitoring separate.
+  Never invent a vote, checkpoint block or progress state. Request bounded
+  same-session clarification for missing or ambiguous `new_results`.
+- validate completed reports from all active participants and synthesis. N
   adjacent completed `DISAGREE`/`NONE` reports across the N active participants
   stall the exchange, while substantive progress resets the stall count;
   unanimous consensus requires N consecutive `AGREE` reports;

@@ -487,6 +487,8 @@ if call_log:
             "compression": "COMPRESSION ONLY" in prompt,
             "delivery_reason": "Validation failed: Report exceeds conservative" in prompt,
             "missing_controls": "Validation failed: Missing or malformed final verdict" in prompt,
+            "progress_reason": any(line.startswith("Validation failed:") and "new_results" in line
+                                   for line in prompt.split("\n")),
             "sees_question": "QUESTION:" in prompt,
             "sees_task": ("YOUR TASK THIS TURN:" in prompt or "FINAL AGREED ANSWER:" in prompt or "COLD READER AUDIT:" in prompt),
             "sees_verdict_cue": "VERDICT: AGREE" in prompt,
@@ -593,6 +595,10 @@ report = (
     f"next_bounded_step: done\ntoken_cost: unavailable\nEND CHECKPOINT\n"
     f"{body}\nVERDICT: {verdict}"
 )
+
+field = os.environ.get("FAKE_AGY_RETRY_FIELD" if is_recovery else "FAKE_AGY_INITIAL_FIELD")
+if field is not None:
+    report = report.replace(f"new_results: {progress}\n", field, 1)
 
 if mode == "bad_then_large":
     if not is_recovery:
@@ -720,6 +726,59 @@ def run_case(root, fake_bin, name, mode, extra_args=None, *, synthesize=False,
         rows,
         transcript.read_text(encoding="utf-8") if (transcript := save).exists() else "",
     )
+
+
+def check_progress_clarification(root, fake_bin):
+    """Only validated progress can complete a turn or affect a stall."""
+    def run(label, field, *, participants="claude,gemini", mode="stalled", persistent=False):
+        log = root / f"{label}-agy.jsonl"
+        env = {"FAKE_AGY_MODE": mode, "FAKE_AGY_CALL_LOG": str(log),
+               "FAKE_AGY_INITIAL_FIELD": field}
+        if persistent:
+            env["FAKE_AGY_RETRY_FIELD"] = field
+        progress, _, transcript = run_case(
+            root, fake_bin, label, mode, max_rounds=2, expected_code=1 if persistent else 0,
+            extra_args=["--participants", participants], extra_env=env)
+        calls = [json.loads(row) for row in log.read_text().splitlines()]
+        assert not calls[0]["resumed"] and not calls[0]["recovery"]
+        return progress, transcript, calls
+
+    # The earlier participants give explicit NONE. A plain-language final
+    # negative should finish the streak immediately, without a clarification.
+    for participants, negative in (("claude,gemini", "No progress"),
+                                   ("claude,codex,gemini", "NO NEW RESULTS.")):
+        count = len(participants.split(","))
+        progress, transcript, calls = run(
+            f"negative-{count}", f"new_results: {negative}\n", participants=participants)
+        assert "NO CONSENSUS — STALLED" in transcript and transcript.count("new_results: NONE") == count
+        assert progress.count("turn completed") == count
+        assert "Gemini report format repaired" in progress and "recovery: yes" not in progress
+        assert len(calls) == 1
+
+    progress, transcript, calls = run("explicit-progress", "new_results: new: verified case 4\n")
+    assert len(calls) == 2 and not any(c["recovery"] for c in calls)
+    assert "STALLED" not in transcript and transcript.count("new_results: NEW: verified case 4") == 2
+
+    for label, field in (("missing", ""), ("blank", "new_results: \n"),
+                         ("bare", "new_results: NEW:\n"), ("unclear", "new_results: Still checking\n")):
+        progress, transcript, calls = run("clarify-" + label, field)
+        assert len(calls) == 2, (label, calls)
+        initial, retry = calls
+        assert retry["recovery"] and retry["resumed"] and retry["progress_reason"]
+        assert retry["conversation_id"] == initial["conversation_id"]
+        assert "Gemini invalid report 1/2" in progress and progress.count("Gemini turn completed") == 1
+        assert "NO CONSENSUS — STALLED" in transcript
+        assert transcript.count("## Gemini") == 1 and transcript.count("new_results: NONE") == 2
+
+    # Either unanimous agreement or a stall would follow if this last vote
+    # were counted. The second invalid report must instead end the attempt.
+    for mode in ("success", "stalled"):
+        progress, transcript, calls = run("unclear-twice-" + mode, "new_results: Maybe\n",
+                                          mode=mode, persistent=True)
+        assert len(calls) == 2 and calls[1]["progress_reason"]
+        assert "Gemini invalid report 2/2" in progress and "Gemini turn completed" not in progress
+        assert "ABORTED" in transcript and "## Gemini" not in transcript
+        assert "CONSENSUS REACHED" not in transcript and "STALLED" not in transcript
 
 
 def check_cold_reader_selection(root, fake_bin):
@@ -1243,6 +1302,7 @@ def main():
         assert "NO CONSENSUS — STALLED" in stalled_transcript
         assert stalled_transcript.count("## Claude") == 1
         assert stalled_transcript.count("## Codex") == 1
+        check_progress_clarification(root, fake_bin)
 
         _, _, progressing = run_case(
             root, fake_bin, "peer-progress-resets-stall", "stalled", max_rounds=2,

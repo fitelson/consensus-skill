@@ -55,22 +55,19 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Read
 - Every live research/synthesis call has an independent 3600-second cap by
   default. Recovery resumes the same session within a bounded 600 seconds,
   without new research or tools. A cap or transport failure is not `DISAGREE`.
-- Each completed report begins with one coherent six-field `CHECKPOINT` (strict
-  unindented fields, LF-only line boundaries, Markdown fenced code examples
-  ignored) and requires a nonempty substantive answer and literal final-line
-  `VERDICT: AGREE` or `VERDICT: DISAGREE`, with
-  no lowercase spelling or surrounding spaces. Formatting alone never rejects a
-  turn: before validation the runner deterministically repairs formatting
-  (repeated interim checkpoint blocks, decorated/indented/bulleted markers,
-  unterminated blocks, missing or empty fields, non-canonical `new_results`,
-  misplaced or decorated verdict lines) and logs each repair in the progress
-  file. A report with no checkpoint or no verdict at all is not formatting and
-  still goes to bounded recovery. Required fields are `elapsed`,
+- Request one six-field `CHECKPOINT`, a substantive answer and an exact final
+  `VERDICT: AGREE` or `VERDICT: DISAGREE`. Required fields are `elapsed`,
   `tentative_verdict`, `new_results`, `current_obstruction`, `next_bounded_step`,
-  and `token_cost`.
-- Completed `new_results` must be `NONE`, `NONE: reason`, or `NEW: concrete
-  facts`. N adjacent completed `DISAGREE`/`NONE` reports across the N active
-  participants stall; substantive progress resets the count. Preserve completed reports.
+  and `token_cost`. For completed reports the runner can keep the latest
+  checkpoint, read bulleted fields, fill missing metadata and normalize a decorated
+  or misplaced verdict. Check `report format repaired` entries in the progress
+  log. Strict validation follows repair. A missing checkpoint block or vote
+  still requires bounded recovery.
+- Use `NONE`, `NONE: reason`, or `NEW: concrete facts` for `new_results`.
+  N adjacent completed `DISAGREE`/`NONE` reports stall the exchange. The
+  runner recognizes `No progress` and `No new results` as `NONE`. Missing,
+  blank or ambiguous progress and bare `NEW:` require bounded same-session
+  clarification. Only the validated result counts.
 - Synthesis uses its own stable session (Claude if participating, else the first
   participant, overridable via `--synthesizer`) and must return an internal
   checkpoint plus `VERDICT: AGREE`, validated before stripping controls for display.

@@ -31,6 +31,10 @@ For every behavioral change:
   only peer waits/idle time; stop after two consecutive missed semantic deadlines;
 - keep the separate 600-second/five-silent-interval monitor, common 3600-second
   live-call cap, and bounded 600-second recovery;
+- preserve logged format repair before strict validation of completed pins,
+  turns, synthesis and cold reads. Keep live checkpoint monitoring separate.
+  Never invent a vote, checkpoint block or progress state. Request bounded
+  same-session clarification for missing or ambiguous `new_results`.
 - require coherent completed checkpoint/verdict reports from all active
   participants; N adjacent completed `DISAGREE`/`NONE` reports stall, and
   substantive progress resets the count; unanimous consensus requires N

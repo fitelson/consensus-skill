@@ -946,6 +946,55 @@ class ReportValidationTests(RunnerCase):
         self.assertIn(ANSWER, repaired)
         self.assertTrue(any("latest of 2" in note for note in notes))
 
+    def test_progress_repair_recognizes_only_explicit_states(self):
+        for raw, canonical in (
+            ("none", "NONE"), ("No progress", "NONE"), ("NO NEW RESULTS.", "NONE"),
+            ("None: repeated the search", "NONE: repeated the search"),
+            ("new: found a counterexample", "NEW: found a counterexample"),
+            ("New : Case 2: verified", "NEW: Case 2: verified"),
+        ):
+            with self.subTest(raw=raw):
+                original = report(new_results=raw, verdict="DISAGREE")
+                self.assertIsNone(self.helper("checkpoint_of")(original))
+                notes = []
+                repaired = self.helper("normalize_report")(original, notes)
+                cp, vote = self.assert_report_valid(repaired)
+                self.assertEqual(cp["new_results"], canonical)
+                self.assertEqual(vote, "DISAGREE")
+                self.assertIn("canonicalized new_results", notes)
+                self.assertEqual(self.helper("normalize_report")(repaired), repaired)
+
+    def test_ambiguous_progress_cannot_supply_a_vote_or_stall(self):
+        for value in (None, "", "   ", "NEW", "NEW:", "new:  ", "Verified case 4",
+                      "New questions remain", "None of the premises is needed",
+                      "No progress on A but found a proof of B", "NEW: No progress",
+                      "NEW: not reported (runner-supplied)", "NEW: not specified",
+                      "NONE\nnew_results: NEW: conflicting answer"):
+            with self.subTest(value=value):
+                raw = report(new_results=value or "")
+                if value is None:
+                    raw = raw.replace("new_results: \n", "")
+                for original in (raw, checkpoint("NONE") + "\n" + raw):
+                    repaired = self.helper("normalize_report")(original)
+                    with self.assertRaisesRegex(self.runner.InvalidReport, "new_results"):
+                        self.helper("validate_report")(repaired)
+
+    def test_progress_clarification_requests_a_complete_report_without_echoing_input(self):
+        raw = report(new_results="private ambiguous progress")
+        with self.assertRaises(self.runner.InvalidReport) as problem:
+            self.helper("validate_report")(self.helper("normalize_report")(raw))
+        invoke = mock.Mock(return_value=("", report(new_results="NONE")))
+        _, answer = self.helper("recover_report")(
+            invoke, "report only", 10, self.runner.CheckpointMonitor(),
+            problem.exception, mock.Mock())
+        invoke.assert_called_once()
+        prompt = invoke.call_args.args[0]
+        self.assertIn("new_results", prompt)
+        self.assertIn("NONE", prompt)
+        self.assertIn("NEW:", prompt)
+        self.assertNotIn("private ambiguous progress", prompt)
+        self.assertEqual(self.assert_report_valid(answer)[0]["new_results"], "NONE")
+
     def test_decorated_and_misplaced_controls_are_repaired(self):
         normalize = self.helper("normalize_report")
         decorated = ("Preamble before the checkpoint.\n**CHECKPOINT**\n"

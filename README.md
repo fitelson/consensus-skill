@@ -231,14 +231,21 @@ ACTIVE work) can stop a call first. The cap does not replace either rule or
 reset semantic state. Normal
 unfinished work resumes the same research session at the next tranche.
 
-Every completed participant report must begin with exactly one six-field
-`CHECKPOINT` and end with literal `VERDICT: AGREE` or `VERDICT: DISAGREE`, with
-no lowercase spelling or surrounding spaces. `new_results` must be
-`NONE`, `NONE: reason`, or `NEW: concrete facts`. The checkpoint and verdict
-must describe the same completed report; earlier commentary cannot override it.
-N adjacent completed `DISAGREE`/`NONE` reports across the N active participants
-end with a stalled no-consensus outcome; substantive progress resets the count
-and all stalled reports remain saved. Transport failure is not semantic disagreement.
+The runner validates a completed report after normalizing its format. It
+requires one six-field `CHECKPOINT`, a substantive answer and an exact final
+`VERDICT: AGREE` or `VERDICT: DISAGREE`. If a model repeats an interim
+checkpoint before its final one, the runner keeps the latest block. It can
+also repair decorated controls, fill missing metadata and move the last
+recognized verdict to the end. Look for `report format repaired` in the
+progress log. A successful repair avoids a recovery call.
+
+Use `new_results: NONE` or `NONE: reason` for no progress and `NEW: concrete
+facts` for a new result. N adjacent completed `DISAGREE`/`NONE` reports stall
+an N-participant debate. The runner saves all stalled reports. It recognizes
+`No progress` and `No new results` as `NONE` and accepts `new: found a
+counterexample` as `NEW: found a counterexample`. If the field is missing,
+empty, just `NEW:` or ambiguous, the runner asks for clarification in the
+same session. Only a validated report can count as a vote or affect a stall.
 
 Unanimous consensus requires N consecutive valid completed `AGREE` reports
 across the N active participants (2 for a two-model debate, 3 for a three-model
@@ -270,8 +277,9 @@ token count. The guard never blindly truncates decisive arguments, proof steps,
 counterexamples, qualifications, or verdicts; unsuccessful compression leaves
 the report undelivered rather than falsely treating it as a valid answer.
 
-If a report is malformed, the recovery prompt identifies the validation
-failure. When the first oversized reply occurs during that recovery, a
+If validation still fails after repair, the recovery prompt identifies the
+failure. A missing checkpoint block or vote still requires recovery. When
+the first oversized reply occurs during that recovery, a
 single compression request can use the remaining time in the same session.
 The runner checks that an exact verdict survives compression, while oversized
 synthesis dissent is classified as dissent before compression so recovery never
@@ -281,7 +289,7 @@ and Danger Pass verdict lines. Danger Pass accepts findings like
 `**Lemma 1: FIX, add the missing case.**`, `Part 1: Lemma 2: CLEAR. Checked.`,
 and three-cell Markdown tables as well as plain `FIX: ...` lines while rejecting
 prose false positives (`Note: FIX ...`, `CLEAR-cut`). Each tag needs a finding
-on the same line; the final consensus verdict still has to match exactly.
+on the same line. The normalized final verdict still has to match exactly.
 
 Each `--context` input must be a regular UTF-8 file of at most 64,000,000
 bytes. Gemini also has a separate limit on the whole prompt. After observing

@@ -92,20 +92,23 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
    fenced code examples ignored), a nonempty substantive answer (empty fences
    rejected), and a final-line `VERDICT: AGREE` or `VERDICT: DISAGREE`,
    literally with no case or surrounding-space normalization in the validator.
-   Before validation, `normalize_report` repairs formatting deterministically
-   (see the Checkpoint and report schema in OPERATIONS.md) and the runner logs
-   every repair; a report that already validates is left byte-for-byte
-   unchanged, and a report with no checkpoint block or no verdict line is never
-   repaired into a valid one. Do not mix an
-   earlier checkpoint with a later verdict or accept explicit terminal failure
+   After basic newline normalization, `normalize_report` leaves valid reports
+   unchanged and attempts deterministic repairs on malformed reports within
+   the delivery limit. Log repairs before strict validation. Never infer an
+   absent checkpoint block or vote. See the
+   [report schema](references/OPERATIONS.md#checkpoint-and-report-schema).
+   Do not mix an earlier checkpoint with a later verdict or accept explicit terminal failure
    as successful completion. Flush UTF-8 and trailing JSON without LF at stdout
    EOF, freeze Claude/Gemini terminal fallback at the first successful `result`
    frame, and observe Claude terminal-result checkpoints while suppressing
    duplicate checkpoint logging.
 9. Require completed-report `new_results` to be `NONE`, `NONE: reason`, or
    `NEW: concrete facts`. N adjacent completed `DISAGREE`/`NONE` reports across
-   the N active participants stall the exchange; substantive progress resets
-   the count. Preserve all completed reports.
+   the N active participants stall the exchange. Normalize explicit no-progress
+   statements and case variants. Never supply a placeholder for `new_results`.
+   Missing, empty or ambiguous progress requires bounded same-session
+   clarification. Only validated reports affect the counters. Preserve all
+   completed reports.
 10. Require N consecutive completed `AGREE` reports for unanimous consensus
     across the N active participants (2 in a two-model debate, 3 in a
     three-model debate). Agreement that the question remains unresolved is
@@ -415,8 +418,7 @@ Runner fixes:
 - The fallback agreed answer, and `--no-synthesize`, publish both final
   agreeing reports.
 - A failed CLI exit logs a bounded stderr tail.
-- Blank lines before the checkpoint and CRLF endings are tolerated, and other
-  formatting problems are repaired and logged rather than rejected.
+- Blank lines before the checkpoint and CRLF endings are tolerated.
 - The manifest records effort provenance separately (`effort_source`).
 - Synthesis recovery logs stream-silence intervals.
 - `CheckpointMonitor` resolves its default interval at construction.
@@ -536,3 +538,18 @@ December 12, 2026 self-audit repairs against `eeb5aaa`
 - Offline verification covers the skill metadata, compilation, fake-CLI
   acceptance tests, 178 hardening tests, 40 lifecycle tests and whitespace.
   It does not certify live CLI behavior or remote context delivery.
+
+December 13, 2026 cold-reader selection and report repair
+
+- `43b7df8` made Astra 6.3 Ultra the preferred optional cold reader.
+  Unavailability permits fallback to a debate model, with the synthesizer
+  last. An explicit provider selection remains binding.
+- `9426a13` added logged format repair for completed reports. A Gemini
+  blind pin that repeats its interim checkpoint can now pass with its latest
+  block. The strict validator and live semantic deadlines remain in force.
+- An offline replay with fake providers verified the repair log for a blind
+  pin, debate turn, synthesis and cold read. All four reports passed without
+  a recovery call. Both digests matched the normalized pin and its body.
+- The progress follow-up maps `No progress` and `No new results` to `NONE`.
+  Tests cover two- and three-model stalls, explicit new findings, a single
+  successful clarification and repeated ambiguity that cannot count as a vote.

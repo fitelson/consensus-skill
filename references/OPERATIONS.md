@@ -195,71 +195,71 @@ END CHECKPOINT
 VERDICT: AGREE|DISAGREE
 ```
 
-The alternatives above are schematic: emit one actual `new_results` value.
-Use exactly `NONE` or `NONE: reason` for no substantive new result, and
-`NEW: concrete facts` for progress. Free-text variants such as "No substantive
-new result" are not valid progress states. All six fields are required; use an
-explicit unavailable value for unknown token/cost figures rather than omitting
-`token_cost`.
+Fill in all six fields. Use `unavailable` for unknown cost figures. Write
+`NONE` or `NONE: reason` when no substantive result is new, and
+`NEW: concrete facts` when reporting progress. Give exactly one final verdict.
 
-Use the final complete checkpoint associated with the completed answer and its
-verdict, never the first checkpoint from concatenated earlier commentary.
-The final nonempty verdict line must be literally `VERDICT: AGREE` or
-`VERDICT: DISAGREE`, with no lowercase spelling or leading/trailing spaces.
-There is no case or surrounding-whitespace normalization in the verdict parser.
-Reject other values or trailing material. Validate terminal completion/error
-events too: a successful process exit alone does not make an intermediate
-assistant report eligible for convergence.
+### How completed reports are repaired
 
-Provider extractors preserve outer verdict whitespace; end-to-end tests reject
-leading/trailing spaces through both assistant fallback and terminal-result
-extraction. Canonical `NONE` and `NEW:` tokens are case-sensitive. A body made
-only of protocol controls is not substantive, including a second verdict line
-left over after stripping the final verdict. Substantive text may quote controls.
+Provider extraction preserves the original control-line spacing. The runner
+converts CRLF endings and removes blank lines before the checkpoint. It
+splits on LF only. Unicode separators U+2028, U+2029 and U+0085 remain text.
 
-Before validation the runner drops blank lines ahead of the checkpoint and
-converts CRLF line endings. Report parsing uses LF-only line boundaries across
-checkpoints, verdicts, bodies, validation, and oversized Codex tails; Unicode
-line separators (U+2028, U+2029, U+0085) inside a report remain ordinary text,
-not event or report line boundaries.
+If the result already passes ordinary report validation, the runner leaves
+it unchanged. Oversized reports go through the delivery guard. Otherwise
+`repair_report_format` attempts the following repairs before strict validation.
 
-Formatting never rejects a turn by itself. If the normalized report does not
-already validate, `repair_report_format` rebuilds it from what the report
-already says, and the runner logs every repair as a "report format repaired"
-progress entry:
+- Keep the latest recognized checkpoint block and drop earlier interim blocks.
+  Move the retained block to the beginning. Close an unterminated block when
+  its fields identify it.
+- Recognize headings, quotes, emphasis and up to three spaces of indentation
+  around control markers. Read bulleted, bold or indented fields. Retain
+  recognized stray text from the selected block as part of the answer.
+- Supply placeholders for missing or empty fields except `new_results`. For example, `token_cost`
+  defaults to `unavailable`. A missing `tentative_verdict` can take the
+  report's explicit final vote. The reverse inference is forbidden.
+- Normalize the case and spacing of explicit `NONE`, `NONE: reason` and
+  `NEW: finding` markers. A whole field reading `No progress` or
+  `No new results` also becomes `NONE`, regardless of case or a final
+  period. The runner never supplies a progress field from an earlier block.
+- Recognize decorated or padded verdicts, including case variations and a
+  trailing period or carriage return. During repair, move the last recognized
+  verdict to the end and log a note if the recognized votes conflict.
 
-- the latest checkpoint block is kept as the single canonical block at the top,
-  and earlier interim checkpoint blocks (for example a repeated Turn-0
-  checkpoint) are dropped;
-- heading, quote, bold/italic/backtick decoration and up to three spaces of
-  indentation on control lines are removed, and `End Checkpoint`, `checkpoint:`
-  and similar spellings are recognized;
-- bulleted, bolded or indented field lines are read, stray lines inside the
-  block move to the body, an unterminated block is closed, and missing or empty
-  fields get explicit runner placeholders (`not reported`, `unavailable`);
-- `new_results` is put into canonical form (`none` → `NONE`, `new:` → `NEW:`,
-  unprefixed text → `NEW: ...`);
-- verdict lines in any case, decorated, padded, with a trailing period or CR,
-  or not on the last line, are canonicalized and the last one is moved to the
-  end (conflicting verdict lines use the last one, with a logged note).
+If `new_results` is missing, blank, a bare `NEW:` or ambiguous prose, the
+runner requests a complete report clarifying the field in the same session.
+Conflicting progress entries in one checkpoint and contradictions such as
+`NEW: No progress` also require clarification. These checks recognize
+specific forms and cannot establish the truth or novelty of a claim.
 
-Repair never invents protocol content: a report with no checkpoint block, no
-verdict line, or a trailing unclosed code fence is left unrepaired and goes to
-validation and bounded same-session recovery. Lines indented four or more
-spaces (indented code) and fenced lines are never treated as controls. The
-validator itself stays strict on the canonical form. `tentative_verdict` remains a required
-non-empty free-form field. Inside backtick or tilde code fences, examples
-of checkpoints, verdicts and Danger Pass findings have no protocol effect.
-The final vote must be outside any fence. Code can be a substantive answer
-if the fence has content.
+Each completed-report repair is logged under `report format repaired` in the
+progress log. This applies to blind pins, debate turns, synthesis and cold
+reads, including recovered reports. Blind-pin digests cover the accepted
+normalized report and its body. The private stream journal retains the
+original provider output within the stream limits.
+
+### What still requires validation
+
+The validator requires exactly one coherent checkpoint with six unindented
+fields, a substantive body and an exact, unpadded final verdict. Fenced
+examples cannot supply checkpoints, verdicts or Danger Pass findings.
+Four-space or tab indentation excludes a line from marker recognition during
+repair. Nonempty code can still be a substantive answer.
+
+A report without a recognizable checkpoint block or final vote cannot pass.
+The runner also leaves ambiguous controls inside an unclosed fence alone.
+Any remaining validation failure follows the bounded same-session recovery
+rules. Synthesis still requires `AGREE`, and Danger Pass still requires a
+structured finding. A successful process exit alone cannot override a
+terminal provider failure.
 
 A Codex `error` event fails the turn only if no later `turn.completed`
 supersedes it, because Codex reports retried stream reconnects the same way.
 `turn.failed` is always terminal. This rule comes from reading the event
 stream format; it has not been checked against a live reconnect trace.
 
-The six fields also define live semantic checkpoints. A completed response must
-still pass report validation even if the stream was active throughout the call.
+Live semantic checkpoints use the strict six-field parser. Completed-report
+repair cannot retroactively satisfy a missed deadline or clear a latched stop.
 
 ## Sessions and bounded recovery
 
@@ -342,9 +342,10 @@ the best-supported answer, not a claim of proof.
 Stall detection follows adjacent completed reports across all active
 participants: N adjacent `DISAGREE` reports with `new_results` equal to `NONE`
 or `NONE: reason` end normally with a stalled no-consensus outcome.
-Intervening substantive `NEW: facts` progress resets the count; an intervening
-`AGREE` report also breaks a `DISAGREE`/`NONE` sequence. Save all stalled
-reports before stopping. An invalid or failed call is not a completed report.
+An intervening validated `NEW:` entry or an `AGREE` report resets the count.
+An invalid attempt neither advances nor resets it. A corrected report counts
+once. If the bounded retry still leaves progress unclear, the turn fails
+without contributing a vote or a stall. Save all stalled reports before stopping.
 
 After consensus, the designated synthesizer (Claude when participating, else
 the first active participant; overridable via `--synthesizer`) synthesizes in a
@@ -483,7 +484,7 @@ blindly slicing the report. Do not promote an oversized or incompletely
 compressed report to a valid deliverable. Preserve its private diagnostic
 record and the last substantive agreed answer when fallback is appropriate.
 
-For a formatting failure, recovery includes the runner's validation reason.
+If validation still fails after repair, recovery includes the runner's reason.
 Provider diagnostics and discarded report bodies are not copied into prompts.
 If a report-only recovery produces the first oversized reply with an exact
 verdict, one compression request may use the remaining recovery time. This

@@ -2370,6 +2370,32 @@ def _iter_fence_annotated(lines):
             yield index, line, True, False
 
 
+_NO_PROGRESS = re.compile(r"(?:none|no[ \t]+progress|no[ \t]+new[ \t]+results)\.?", re.I)
+
+
+def _canonical_new_results(value, *, repair=True):
+    """Recognize explicit progress states. None means the author must clarify."""
+    value = value.strip()
+    if value == "NONE" or (repair and _NO_PROGRESS.fullmatch(value)):
+        return "NONE"
+    tag, colon, detail = value.partition(":")
+    if not colon:
+        return None
+    if repair:
+        tag = tag.strip().upper()
+    detail = detail.strip()
+    if tag == "NONE":
+        if detail:
+            return "NONE: " + detail
+        return "NONE" if repair else None
+    if tag != "NEW" or not detail or _NO_PROGRESS.fullmatch(detail):
+        return None
+    # Old repair placeholders are not findings, even if echoed by a peer.
+    if detail.casefold() in {"not specified", "not reported (runner-supplied)"}:
+        return None
+    return "NEW: " + detail
+
+
 def checkpoint_of(text):
     """Return a validated participant checkpoint mapping, or None.
 
@@ -2400,7 +2426,7 @@ def checkpoint_of(text):
         return None
     if any(not fields.get(field) for field in CHECKPOINT_FIELDS):
         return None
-    if not re.fullmatch(r"NONE(?::\s*\S.*)?|NEW:\s*\S.*", fields["new_results"]):
+    if _canonical_new_results(fields["new_results"], repair=False) is None:
         return None
     return fields
 
@@ -2690,19 +2716,6 @@ def _field_of(line):
     return key, value
 
 
-def _canonical_new_results(value):
-    v = value.strip()
-    match = re.match(r"(?i)none\b[ \t]*[:.\-–—]?[ \t]*(.*)$", v)
-    if match:
-        rest = match.group(1).strip()
-        return "NONE: " + rest if rest else "NONE"
-    match = re.match(r"(?i)new\b[ \t]*[:.\-–—]?[ \t]*(.*)$", v)
-    if match:
-        rest = match.group(1).strip()
-        return "NEW: " + (rest or "not specified")
-    return "NEW: " + v if v else "NEW: not reported (runner-supplied)"
-
-
 def repair_report_format(text):
     """Deterministically repair report *formatting*, never its content.
 
@@ -2710,9 +2723,9 @@ def repair_report_format(text):
     unchanged with no notes. Otherwise the report is rebuilt from what it
     already says: the latest checkpoint block (decorated, indented, bulleted,
     unterminated or misplaced blocks included) becomes the single canonical
-    block at the top, earlier interim checkpoint blocks are dropped, missing or
-    empty checkpoint fields are filled with explicit runner placeholders,
-    new_results is put into canonical NEW:/NONE form, and the (last) verdict
+    block at the top, earlier interim checkpoint blocks are dropped, and
+    missing fields other than new_results can receive explicit placeholders.
+    Only explicit progress states are canonicalized. The (last) verdict
     line is canonicalized and moved to the end. A report with no verdict at all
     is left without one, because agreement cannot be inferred from formatting.
     """
@@ -2757,6 +2770,9 @@ def repair_report_format(text):
                 break
             key, val = (None, None) if jfence else _field_of(jline)
             if key:
+                if (key == "new_results" and key in fields
+                        and _canonical_new_results(fields[key]) != _canonical_new_results(val)):
+                    val = ""  # Conflicting fields in one block need clarification.
                 fields[key] = val
                 j += 1
                 continue
@@ -2782,8 +2798,16 @@ def repair_report_format(text):
         return basic, []
     if len(blocks) > 1:
         notes.append(f"kept the latest of {len(blocks)} checkpoint blocks")
-    chosen = dict(blocks[-1][2]) if blocks else {}
-    strays = list(blocks[-1][3]) if blocks else []
+    chosen = dict(blocks[-1][2])
+    canonical = _canonical_new_results(chosen.get("new_results", ""))
+    if canonical is None:
+        # Keep the invalid report for the ordinary bounded recovery path.
+        # Never borrow progress from an earlier checkpoint or manufacture it.
+        return basic, []
+    if canonical != chosen["new_results"]:
+        notes.append("canonicalized new_results")
+    chosen["new_results"] = canonical
+    strays = list(blocks[-1][3])
     if strays:
         notes.append("moved stray lines out of the checkpoint block")
     verdict = None
@@ -2797,20 +2821,15 @@ def repair_report_format(text):
     placeholder = {
         "elapsed": "not reported",
         "tentative_verdict": verdict or "not reported",
-        "new_results": "NEW: not reported (runner-supplied)",
         "current_obstruction": "not reported",
         "next_bounded_step": "not reported",
         "token_cost": "unavailable",
     }
-    missing = [f for f in CHECKPOINT_FIELDS if not chosen.get(f)]
-    if missing and blocks:
+    missing = [f for f in placeholder if not chosen.get(f)]
+    if missing:
         notes.append("filled missing checkpoint field(s): " + ", ".join(missing))
     for field in missing:
         chosen[field] = placeholder[field]
-    canonical = _canonical_new_results(chosen["new_results"])
-    if canonical != chosen["new_results"]:
-        notes.append("canonicalized new_results")
-    chosen["new_results"] = canonical
     body_lines = strays + [line for index, line in enumerate(lines) if index not in consumed]
     while body_lines and not body_lines[0].strip():
         body_lines.pop(0)
@@ -2989,7 +3008,8 @@ def validate_report(text, synthesis=False, danger_pass=False):
         for _, line, _, is_delim in _iter_fence_annotated(body_lines)
     )
     if not cp:
-        raise InvalidReport("Missing or invalid six-field checkpoint; use NEW: facts or NONE")
+        raise InvalidReport("Missing or invalid six-field checkpoint. Clarify new_results with "
+                            "NONE if there was no progress, or NEW: followed by a concrete finding.")
     if not verdict:
         raise InvalidReport("Missing or malformed final verdict; use exactly VERDICT: AGREE "
                             "or VERDICT: DISAGREE on its own last line")
