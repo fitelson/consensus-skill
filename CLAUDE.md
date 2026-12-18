@@ -34,17 +34,21 @@ For every behavioral change:
 - preserve logged format repair before strict validation of completed pins,
   turns, synthesis and cold reads. Keep live checkpoint monitoring separate.
   Never invent a vote, checkpoint block or progress state. Request bounded
-  same-session clarification for missing or ambiguous `new_results`.
+  same-session clarification for missing or ambiguous `new_results`. Replace
+  checkpoint `elapsed` with runner-measured per-call wall time.
 - require coherent completed checkpoint/verdict reports from all active
   participants; N adjacent completed `DISAGREE`/`NONE` reports stall, and
   substantive progress resets the count; unanimous consensus requires N
   consecutive `AGREE` reports;
 - require an internal checkpoint plus `VERDICT: AGREE` for synthesis, stripping
-  control material only for display;
-- preserve opt-in `--blind-pins`, `--danger-pass` (implying `--blind-pins`,
-  start-vs-end `--context` SHA-256 checks, and structured `CLEAR|FIX|BLOCKS`
-  verdict lines), and `--cold-reader` / `--cold-reader-provider` (isolated
-  post-synthesis audit with `subagents=0`, private `0600` `.pins.json` and
+  control material only for display, and label fallback outputs explicitly
+  (`Agreeing turns (synthesis disabled)` / `Agreeing turns (synthesis failed)`);
+- preserve opt-in `--blind-pins` (unscored `VERDICT: PIN` on Phase 0, rejected
+  on normal turns), `--danger-pass` (implying `--blind-pins`, start-vs-end
+  `--context` SHA-256 checks, and structured `CLEAR|FIX|BLOCKS` verdict lines),
+  and `--cold-reader` / `--cold-reader-provider` (bare `--cold-reader` prefers
+  `gpt-6.3-astra`/`ultra` with debate-model fallback; isolated post-synthesis
+  audit with `subagents=0`, private `0600` `.pins.json` and
   `.cold-reader-stream.jsonl` reserved in the disjoint namespace, prompt-fenced
   artifact isolation, incompatible with `--no-synthesize`, and skipped on
   synthesis fallback);

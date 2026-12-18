@@ -30,18 +30,23 @@ When changing the runner:
 - preserve logged format repair before strict validation of completed pins,
   turns, synthesis and cold reads. Keep live checkpoint monitoring separate.
   Never invent a vote, checkpoint block or progress state. Request bounded
-  same-session clarification for missing or ambiguous `new_results`.
+  same-session clarification for missing or ambiguous `new_results`. Replace
+  checkpoint `elapsed` with runner-measured per-call wall time.
 - validate completed reports from all active participants and synthesis. N
   adjacent completed `DISAGREE`/`NONE` reports across the N active participants
   stall the exchange, while substantive progress resets the stall count;
-  unanimous consensus requires N consecutive `AGREE` reports;
-- preserve opt-in `--blind-pins`, `--danger-pass` (implying `--blind-pins`,
-  start-vs-end `--context` SHA-256 verification, and structured
-  `CLEAR|FIX|BLOCKS` verdict lines), and `--cold-reader` /
-  `--cold-reader-provider` (isolated post-synthesis session with `subagents=0`,
-  withheld transcript/pins/peer identities, private `0600` `.pins.json` and
-  `.cold-reader-stream.jsonl` reserved in the disjoint namespace, incompatible
-  with `--no-synthesize`, and skipped on synthesis fallback);
+  unanimous consensus requires N consecutive `AGREE` reports; label synthesis
+  fallbacks explicitly (`Agreeing turns (synthesis disabled)` / `Agreeing turns
+  (synthesis failed)`);
+- preserve opt-in `--blind-pins` (unscored `VERDICT: PIN` on Phase 0, rejected
+  on normal turns), `--danger-pass` (implying `--blind-pins`, start-vs-end
+  `--context` SHA-256 verification, and structured `CLEAR|FIX|BLOCKS` verdict
+  lines), and `--cold-reader` / `--cold-reader-provider` (bare `--cold-reader`
+  prefers `gpt-6.3-astra`/`ultra` with debate-model fallback; isolated
+  post-synthesis session with `subagents=0`, withheld transcript/pins/peer
+  identities, private `0600` `.pins.json` and `.cold-reader-stream.jsonl`
+  reserved in the disjoint namespace, incompatible with `--no-synthesize`, and
+  skipped on synthesis fallback);
 - reserve disjoint artifact paths, refuse existing outputs without explicit
   `--overwrite`, use unique exclusive temporary files, and preserve private modes;
 - reserve native identities exclusively before clearing old artifacts, reject

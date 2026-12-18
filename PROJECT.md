@@ -119,7 +119,9 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
     Validate these before stripping control material for display; classify
     oversized synthesis dissent before compression so synthesis never compresses
     toward `DISAGREE`. Recover or fall back to all N final agreeing reports on
-    invalid or dissenting synthesis.
+    invalid or dissenting synthesis. Label successful synthesis `Agreed answer`,
+    `--no-synthesize` fallback `Agreeing turns (synthesis disabled)`, and failed
+    synthesis fallback `Agreeing turns (synthesis failed)`.
 12. Request compressed reports of at most 40,000 output tokens in every phase.
     A separate conservative 40,000-UTF-8-byte delivery guard requests
     same-session compression instead of blind truncation. Do not equate bytes
@@ -174,13 +176,14 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 18. Preserve opt-in epistemic-independence modes (`--blind-pins`,
     `--danger-pass`, `--cold-reader`, `--cold-reader-provider`) without
     weakening Protocol 3 durability or recovery:
-    - `--blind-pins` runs Phase-0 independent Turn-0 pins with zero peer output,
-      fences all canonical runner artifact paths (including
-      `.cold-reader-stream.jsonl`) and native provider stores (`~/.claude/`,
-      `~/.codex/`, `~/.gemini/`) by prompt, hashes each pin (`sha256` +
-      `body_sha256`) atomically into private `0600` `<progress>.pins.json`
-      before reveal, never terminates early in Phase 0, and reveals peer pins
-      on Round 1;
+    - `--blind-pins` runs Phase-0 independent Turn-0 pins with zero peer output
+      and unscored `VERDICT: PIN` (rejected on normal turns), fences all
+      canonical runner artifact paths (including `.cold-reader-stream.jsonl`)
+      and native provider stores (`~/.claude/`, `~/.codex/`, `~/.gemini/`) by
+      prompt, hashes each pin (`sha256` + `body_sha256`, with runner-measured
+      `elapsed`) atomically into private `0600` `<progress>.pins.json` before
+      reveal, never terminates early in Phase 0, and reveals peer pins on
+      Round 1;
     - `--danger-pass` implies `--blind-pins`, reads and rechecks `--context`
       files via nonblocking regular-file descriptor checks (omitting SHA-256
       citation prompts when no `--context` is supplied), durably records
@@ -555,3 +558,22 @@ December 13, 2026 cold-reader selection and report repair
 - The progress follow-up maps `No progress` and `No new results` to `NONE`.
   Tests cover two- and three-model stalls, explicit new findings, a single
   successful clarification and repeated ambiguity that cannot count as a vote.
+
+December 18, 2026 blind-pin verdict, measured `elapsed`, and fallback headings (`45b137a`), contributed by Jacob Lettie and his team:
+
+- Phase-0 `--blind-pins` reports now end in unscored `VERDICT: PIN` (including
+  format-repair normalization of decorated `PIN` variants and recovery cues);
+  `VERDICT: PIN` is rejected on normal debate turns, synthesis, and cold reads,
+  and `VERDICT: AGREE`/`DISAGREE` are rejected on blind pins.
+- Models are instructed to write `elapsed: unavailable`; the runner injects its
+  measured per-call wall time into streamed checkpoint logs and replaces
+  `elapsed` in the final completed checkpoint block via `runner_elapsed`
+  (fence-aware, CRLF- and Unicode-separator-preserving, inserting `elapsed` if
+  absent).
+- Consensus output headings now distinguish `Agreed answer` (synthesized),
+  `Agreeing turns (synthesis disabled)` (`--no-synthesize`), and
+  `Agreeing turns (synthesis failed)` (synthesis + recovery failure).
+- Added unit and end-to-end offline regressions in `scripts/test_hardening.py`
+  and `scripts/test_consensus.py`; synced `references/OPERATIONS.md`,
+  `PROJECT.md`, `AGENTS.md`, and `CLAUDE.md`. Offline gate passed with 187
+  hardening tests and 40 lifecycle tests.

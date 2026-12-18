@@ -184,7 +184,7 @@ a final-line verdict:
 
 ```text
 CHECKPOINT
-elapsed: ...
+elapsed: <runner-supplied; write unavailable>
 tentative_verdict: ...
 new_results: NONE | NONE: reason | NEW: concrete facts
 current_obstruction: ...
@@ -192,12 +192,20 @@ next_bounded_step: ...
 token_cost: ...
 END CHECKPOINT
 ...
-VERDICT: AGREE|DISAGREE
+VERDICT: AGREE|DISAGREE   (or VERDICT: PIN on unscored Phase-0 blind pins)
 ```
 
-Fill in all six fields. Use `unavailable` for unknown cost figures. Write
+Fill in all six fields. Models write `elapsed: unavailable` rather than
+estimating wall time: the runner injects its measured per-call wall time into
+streamed checkpoint logs and replaces `elapsed` in the final completed
+checkpoint block via `runner_elapsed` (preserving CRLF endings and Unicode line
+separators, ignoring fenced examples, and inserting `elapsed` after
+`CHECKPOINT` if missing). Use `unavailable` for unknown cost figures. Write
 `NONE` or `NONE: reason` when no substantive result is new, and
-`NEW: concrete facts` when reporting progress. Give exactly one final verdict.
+`NEW: concrete facts` when reporting progress. Give exactly one final verdict:
+`VERDICT: PIN` on unscored Phase-0 `--blind-pins` turns (rejected on normal
+turns, synthesis, and cold reads), and `VERDICT: AGREE` or `VERDICT: DISAGREE`
+on all other turns.
 
 ### How completed reports are repaired
 
@@ -222,9 +230,12 @@ it unchanged. Oversized reports go through the delivery guard. Otherwise
   `NEW: finding` markers. A whole field reading `No progress` or
   `No new results` also becomes `NONE`, regardless of case or a final
   period. The runner never supplies a progress field from an earlier block.
-- Recognize decorated or padded verdicts, including case variations and a
-  trailing period or carriage return. During repair, move the last recognized
-  verdict to the end and log a note if the recognized votes conflict.
+- Recognize decorated or padded verdicts (`AGREE`, `DISAGREE`, or `PIN`),
+  including case variations and a trailing period or carriage return. During
+  repair, move the last recognized verdict to the end and log a note if the
+  recognized votes conflict. Strict validation still requires `VERDICT: PIN`
+  exclusively on blind pins and `VERDICT: AGREE` or `VERDICT: DISAGREE` on all
+  other turns.
 
 If `new_results` is missing, blank, a bare `NEW:` or ambiguous prose, the
 runner requests a complete report clarifying the field in the same session.
@@ -368,24 +379,31 @@ cold-reader sessions are marked started only after `subprocess.Popen` succeeds
 `OSError` or journal failure never triggers a bogus `--resume` recovery call.
 The fallback, also used by `--no-synthesize`, is all N final agreeing reports,
 each labelled with its author: the last report alone is often a short
-endorsement of peers. Bare verdict-only text cannot become an empty displayed
-answer. Retain the agreed content through recovery and fallback.
+endorsement of peers. Transcript and console output distinguish these outcomes
+explicitly: successful synthesis is headed `Agreed answer`, `--no-synthesize`
+uses `Agreeing turns (synthesis disabled)`, and synthesis failure uses
+`Agreeing turns (synthesis failed)`. Bare verdict-only text cannot become an
+empty displayed answer. Retain the agreed content through recovery and fallback.
 
 ## Blind Turn-0 pins, Danger Pass, and isolated cold reader
 
 Three opt-in flags (adapted from practices in Jacob Lettie and the Purity of
 Pure team's guide *Checkable by Design*: blind hashed pins, adversarial danger
-passes, and isolated cold reads) strengthen epistemic independence without
-changing Protocol 3 durability, checkpointing, or recovery semantics:
+passes, and isolated cold reads; `VERDICT: PIN`, runner-measured per-call
+`elapsed`, and explicit synthesis-fallback headings were contributed by Jacob
+Lettie and his team) strengthen epistemic independence without changing
+Protocol 3 durability, checkpointing, or recovery semantics:
 
 - **`--blind-pins`**: before Round 1, every active participant (in the active
   `--participants` / `--first` order) files an independent Turn-0 pin in its own
-  stable session with zero peer output shown. Phase 0 is classified as research
+  stable session with zero peer output shown, ending in the unscored marker
+  `VERDICT: PIN` (not `AGREE` or `DISAGREE`). Phase 0 is classified as research
   (respecting `--subagents N` when set), and every Phase-0 prompt explicitly
   fences all canonical runner artifact paths (including
   `.cold-reader-stream.jsonl` when `--cold-reader` is enabled) plus native
   provider session/memory stores (`~/.claude/`, `~/.codex/`, `~/.gemini/`) for
-  both parent and sub-agents. Each pin's full UTF-8 SHA-256 and body SHA-256
+  both parent and sub-agents. Each pin's full UTF-8 SHA-256 (after
+  runner-measured `elapsed` replacement and format repair) and body SHA-256
   are logged immediately to `debate.progress.md` and persisted atomically to
   private (`0600`) `debate.progress.md.pins.json` before the next step. Blind
   pins never satisfy unanimous consensus or stall detection on their own; Round
@@ -688,8 +706,10 @@ Required regression areas include:
 - symmetric streamed journals, semantic deadlines, and ACTIVE-time carryover;
 - separate silence resets/cutoffs and activity-independent common call caps;
 - stable sessions across normal research tranches and bounded recovery;
-- coherent final checkpoint/verdict parsing, canonical progress states, and
-  stalls reset by intervening progress from any active participant;
+- coherent final checkpoint/verdict parsing (including `VERDICT: PIN` on blind
+  pins only, runner-measured `elapsed` injection, and explicit fallback headings
+  for disabled/failed synthesis), canonical progress states, and stalls reset by
+  intervening progress from any active participant;
 - terminal-error rejection, nonempty agreed answers, synthesis control
   validation, same-session recovery, and substantive fallback;
 - EOF-before-exit, startup exceptions, repeated cancellation, leader-exits-first
