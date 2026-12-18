@@ -523,7 +523,8 @@ NOT manufacture disagreement once the answer is genuinely settled.
 best-supported answer to the user's question. Use AGREE when all participants \
 conclude that a claim is presently unresolved: AGREE does not mean that the \
 claim under investigation has been proved. Use DISAGREE only while a material \
-disagreement about the answer or its support remains.
+disagreement about the answer or its support remains. An independent blind pin \
+ends in `VERDICT: PIN`; it is not an agreement vote.
 - Keep each message focused: state your position and the reasoning that matters, \
 not filler.
 - Participant durability rule: work in a long-lived, resumable research session. \
@@ -539,9 +540,10 @@ active work and finish each bounded tranche with a micro-report before resuming 
 the same session. Stream noise is not a semantic checkpoint. Two consecutive \
 missed semantic deadlines or {stall_count_lower} adjacent completed no-progress micro-reports stop work.
 - Participant checkpoint format: begin every returned debate message with exactly \
-this durable cumulative block, filling every field substantively:
+this durable block. The runner replaces elapsed with its measured call time; \
+write unavailable in that field rather than estimating it:
 CHECKPOINT
-elapsed: <wall-clock estimate>
+elapsed: <runner-supplied; write unavailable>
 tentative_verdict: <current verdict>
 new_results: <NEW: genuinely new results, or NONE: reason for no progress>
 current_obstruction: <current obstruction, or none>
@@ -564,9 +566,7 @@ arguments, proof steps, counterexamples, qualifications, and the verdict. \
 YOUR TASK THIS TURN:
 {task}
 
-End your message with EXACTLY one of these two lines, on its own line:
-VERDICT: AGREE      (you fully endorse the current best answer; nothing material to add)
-VERDICT: DISAGREE   (open issues remain that should be resolved)
+{final_verdict_rule}
 
 {transcript_heading}
 {transcript}{context}"""
@@ -639,7 +639,7 @@ Return a compressed report of at most {report_max_tokens} output tokens and belo
 UTF-8 bytes; {long_material}
 Begin your reply with exactly this block, filling every field substantively:
 CHECKPOINT
-elapsed: <wall-clock estimate>
+elapsed: <runner-supplied; write unavailable>
 tentative_verdict: <AGREE or DISAGREE>
 new_results: <NEW: concrete audit findings, or NONE: reason>
 current_obstruction: <current obstruction, or none>
@@ -669,7 +669,7 @@ Keep the transported report below 40000 UTF-8 bytes. Do not revise or dissent \
 from the agreed conclusion; return the supported answer.
 Begin your reply with exactly this block, filling every field substantively:
 CHECKPOINT
-elapsed: <wall-clock estimate>
+elapsed: <runner-supplied; write unavailable>
 tentative_verdict: AGREE
 new_results: <NEW: what the synthesis establishes, or NONE: reason>
 current_obstruction: <current obstruction, or none>
@@ -951,7 +951,8 @@ def build_prompt(me, other, question, turns, opening, context="", *,
         else:
             transcript = "(none yet — you are opening the debate.)"
     if recovery:
-        task = RECOVERY_TASK
+        task = (RECOVERY_TASK + " This is an unscored blind pin; end with VERDICT: PIN."
+                if blind_pin else RECOVERY_TASK)
     elif blind_pin:
         if danger_pass:
             target_ref = ("the reference documents and SHA-256 hashes"
@@ -1000,6 +1001,12 @@ def build_prompt(me, other, question, turns, opening, context="", *,
         report_max_tokens=REPORT_MAX_TOKENS,
         activity_interval=_duration(CLAUDE_REPORT_DEADLINE),
         checkpoint_interval=_duration(CHECKPOINT_DEADLINE),
+        final_verdict_rule=("End your independent blind pin with exactly VERDICT: PIN on its own last line. "
+                            "No shared answer exists yet; this marker is not a vote."
+                            if blind_pin else
+                            "End your message with EXACTLY one of these two lines, on its own line:\n"
+                            "VERDICT: AGREE      (you fully endorse the current best answer; nothing material to add)\n"
+                            "VERDICT: DISAGREE   (open issues remain that should be resolved)"),
         long_material=LONG_MATERIAL[recovery], more_detail=MORE_DETAIL[recovery],
     )
 
@@ -2431,6 +2438,35 @@ def checkpoint_of(text):
     return fields
 
 
+def runner_elapsed(text, seconds):
+    """Replace a model's unobservable elapsed estimate with measured call time."""
+    # Preserve LF/CRLF spelling while using fence-aware checkpoint indexes.
+    lines = text.split("\n")
+    start = field = completed = None
+    for index, bare, in_fence, _ in _iter_fence_annotated(_lf_lines(text)):
+        if in_fence:
+            continue
+        kind, _ = _control_kind(bare)
+        if kind == "start":
+            start, field = index, None
+        elif kind == "end":
+            if start is not None:
+                completed = (start, field)
+            start = field = None
+        elif start is not None and _field_of(bare)[0] == "elapsed":
+            field = index
+    if completed is None:
+        return text
+    start, field = completed
+    if field is None:
+        cr = "\r" if lines[start].endswith("\r") else ""
+        lines.insert(start + 1, "elapsed: " + fmt_dur(seconds) + cr)
+    else:
+        cr = "\r" if lines[field].endswith("\r") else ""
+        lines[field] = "elapsed: " + fmt_dur(seconds) + cr
+    return "\n".join(lines)
+
+
 def no_substantive_progress(checkpoint):
     return checkpoint["new_results"].strip().upper().split(":", 1)[0] == "NONE"
 
@@ -2634,14 +2670,15 @@ def verdict_of(text):
     for _, line, fenced, _ in _iter_fence_annotated(_lf_lines(text)):
         if line.strip():
             last = None if fenced else line
-    return {"VERDICT: AGREE": "AGREE", "VERDICT: DISAGREE": "DISAGREE"}.get(last)
+    return {"VERDICT: AGREE": "AGREE", "VERDICT: DISAGREE": "DISAGREE",
+            "VERDICT: PIN": "PIN"}.get(last)
 
 
 def strip_verdict(text):
     lines = _lf_lines(text)
     while lines and not lines[-1].strip():
         lines.pop()
-    if lines and lines[-1] in ("VERDICT: AGREE", "VERDICT: DISAGREE"):
+    if lines and lines[-1] in ("VERDICT: AGREE", "VERDICT: DISAGREE", "VERDICT: PIN"):
         lines.pop()
     return "\n".join(lines).strip()
 
@@ -2699,7 +2736,7 @@ def _control_kind(line):
         return "end", None
     match = re.fullmatch(
         r"(?i)(?:final[ \t]+)?verdict[ \t]*[:\-–—][ \t]*(?:\*\*|__|`)?[ \t]*"
-        r"(agree|disagree)[ \t]*(?:\*\*|__|`)?[ \t]*\.?", bare)
+        r"(agree|disagree|pin)[ \t]*(?:\*\*|__|`)?[ \t]*\.?", bare)
     if match:
         return "verdict", match.group(1).upper()
     return None, None
@@ -2991,7 +3028,7 @@ def recover_report(invoke, prompt, seconds, monitor, problem, on_compression, *,
         return thinking, answer
 
 
-def validate_report(text, synthesis=False, danger_pass=False):
+def validate_report(text, synthesis=False, danger_pass=False, blind_pin=False):
     # Classify synthesis dissent before compression so an oversized dissenting
     # synthesis never enters a contradictory compression-toward-DISAGREE retry.
     verdict = verdict_of(text)
@@ -3010,9 +3047,10 @@ def validate_report(text, synthesis=False, danger_pass=False):
     if not cp:
         raise InvalidReport("Missing or invalid six-field checkpoint. Clarify new_results with "
                             "NONE if there was no progress, or NEW: followed by a concrete finding.")
-    if not verdict:
-        raise InvalidReport("Missing or malformed final verdict; use exactly VERDICT: AGREE "
-                            "or VERDICT: DISAGREE on its own last line")
+    if not verdict or (blind_pin and verdict != "PIN") or (not blind_pin and verdict == "PIN"):
+        expected = ("VERDICT: PIN" if blind_pin else "VERDICT: AGREE or VERDICT: DISAGREE")
+        raise InvalidReport("Missing or malformed final verdict; use exactly " + expected +
+                            " on its own last line")
     if not substantive:
         raise InvalidReport("Missing substantive answer between checkpoint and verdict")
     lines = _lf_lines(text)
@@ -3732,7 +3770,7 @@ def _main(locks):
                 )
             pieces.append("## Context file hashes\n" + "\n".join(hash_rows) + "\n\n")
         if final:
-            pieces.append(f"## Agreed answer\n{final}\n\n")
+            pieces.append(f"## {answer_heading()}\n{final}\n\n")
         if cold_audit is not None:
             secs = cold_audit.get("secs")
             tag = f", {fmt_dur(secs)}" if secs is not None else ""
@@ -3807,11 +3845,28 @@ def _main(locks):
         return "\n\n".join(f"{turn['who']} (agreed):\n{report_body(turn['text'])}"
                            for turn in turns[-len(participants):])
 
+    def answer_heading():
+        if args.no_synthesize:
+            return "Agreeing turns (synthesis disabled)"
+        if not synthesis_succeeded:
+            return "Agreeing turns (synthesis failed)"
+        return "Agreed answer"
+
     def run_provider_call(who, prompt, *, deadline, monitor, recovery, prior_error=None,
                           **options):
         def invoke(message, seconds):
-            return invoke_provider(who, message, deadline=seconds, monitor=monitor,
-                                   recovery=recovery, **options)
+            call_started = time.perf_counter()
+            call_options = dict(options)
+            original_checkpoint = call_options.get("checkpoint_report")
+            def measured_checkpoint(value):
+                measured = dict(value)
+                measured["elapsed"] = fmt_dur(time.perf_counter() - call_started)
+                if original_checkpoint:
+                    original_checkpoint(measured)
+            call_options["checkpoint_report"] = measured_checkpoint
+            result = invoke_provider(who, message, deadline=seconds, monitor=monitor,
+                                     recovery=recovery, **call_options)
+            return (result[0], runner_elapsed(result[1], time.perf_counter() - call_started))
 
         if not recovery:
             return invoke(prompt, deadline)
@@ -3946,7 +4001,7 @@ def _main(locks):
                 answer = normalize_report(answer, repairs)
                 if repairs:
                     append_progress(who + " blind-pin report format repaired", "; ".join(repairs))
-                cp, verdict = validate_report(answer, danger_pass=danger_pass)
+                cp, verdict = validate_report(answer, danger_pass=danger_pass, blind_pin=True)
                 check_shutdown()
                 monitor.observe(cp)
                 break
@@ -4252,7 +4307,7 @@ def _main(locks):
                         f"reason: {failure_summary(recovery_error)}",
                     )
                     final_answer = agreed_turns()
-        print(f"{BOLD}Agreed answer:{RESET}\n")
+        print(f"{BOLD}{answer_heading()}:{RESET}\n")
         print(textwrap.indent(final_answer, "  "))
 
         if cold_reader:

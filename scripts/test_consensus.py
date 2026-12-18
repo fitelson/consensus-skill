@@ -36,7 +36,7 @@ recovery = os.environ.get("CLAUDE_CODE_DISABLE_THINKING") == "1"
 prompt = sys.stdin.read()
 is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
 is_cold_reader = "COLD READER AUDIT:" in prompt
-is_blind_pin = "BLIND PIN PHASE" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt or "unscored blind pin; end with VERDICT: PIN" in prompt
 is_danger_pass = "Danger Pass" in prompt
 pid_file = os.environ.get("FAKE_CLAUDE_PID_FILE")
 if pid_file:
@@ -54,6 +54,8 @@ if mode in {"page_images", "large_page_image", "page_images_terminal_error"} and
         raise SystemExit(0)
 
 def answer(verdict, result):
+    if is_blind_pin:
+        verdict = "PIN"
     progress = "NONE: repeated search" if result == "none" else "NEW: " + result.split("\n")[0]
     dp_tag = "\nPart 1: FIX (verified in mock danger pass)." if (is_danger_pass and mode != "danger_missing_once") else ""
     if mode == "danger_missing_once" and recovery:
@@ -303,7 +305,7 @@ prompt = sys.stdin.read()
 mode = os.environ.get("FAKE_CODEX_MODE", "success")
 is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
 is_cold_reader = "COLD READER AUDIT:" in prompt
-is_blind_pin = "BLIND PIN PHASE" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt or "unscored blind pin; end with VERDICT: PIN" in prompt
 is_danger_pass = "Danger Pass" in prompt
 thread_id = "00000000-0000-4000-8000-000000000001"
 if is_cold_reader:
@@ -378,9 +380,9 @@ if mode == "interrupt":
     while True:
         time.sleep(0.1)
 with open(out, "w", encoding="utf-8") as handle:
-    verdict = "VERDICT: NOT AGREE" if mode == "malformed" else "VERDICT: AGREE"
+    verdict = "VERDICT: NOT AGREE" if mode == "malformed" else ("VERDICT: PIN" if is_blind_pin else "VERDICT: AGREE")
     stalled = os.environ.get("FAKE_CLAUDE_MODE") == "stalled" and mode != "progress"
-    if stalled:
+    if stalled and not is_blind_pin:
         verdict = "VERDICT: DISAGREE"
     progress = "NONE: repeated search" if stalled else "NEW: independently checked answer"
     dp_tag = "\nPart 1: CLEAR (codex danger pass)." if is_danger_pass else ""
@@ -461,7 +463,7 @@ if trunc_limit > 0 and raw_prompt_bytes > trunc_limit:
 mode = os.environ.get("FAKE_AGY_MODE", "success")
 is_synthesis = ("The debate reached CONSENSUS on the" in prompt and "FINAL AGREED ANSWER:" in prompt)
 is_cold_reader = "COLD READER AUDIT:" in prompt
-is_blind_pin = "BLIND PIN PHASE" in prompt
+is_blind_pin = "BLIND PIN PHASE" in prompt or "unscored blind pin; end with VERDICT: PIN" in prompt
 is_danger_pass = "Danger Pass" in prompt
 is_recovery = ("EXTERNAL RECOVERY TRANCHE" in prompt
                or "SYNTHESIS RECOVERY:" in prompt
@@ -573,7 +575,7 @@ elif mode == "disagree":
     verdict = "DISAGREE"
     progress = "NEW: continuing gemini analysis"
 else:
-    verdict = "AGREE"
+    verdict = "PIN" if is_blind_pin else "AGREE"
     progress = "NEW: independently checked by gemini"
 
 if is_cold_reader:
@@ -1259,25 +1261,25 @@ def main():
         assert "synthesis recovery skipped" in failed_progress
         assert "established no resumable synthesis session" in failed_progress
         assert sum(json.loads(row)["synthesis"] for row in rejected_log.read_text().splitlines()) == 1
-        agreed_body = failed_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        agreed_body = failed_transcript.split("## Agreeing turns (synthesis failed)", 1)[1].split("## Claude", 1)[0]
         assert "Claude (agreed):" in agreed_body and "Mock Claude report." in agreed_body
         assert "Codex (agreed):" in agreed_body and "Mock Codex report." in agreed_body
         _, _, plain_transcript = run_case(root, fake_bin, "no-synthesize-both-turns", "success")
-        agreed_body = plain_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        agreed_body = plain_transcript.split("## Agreeing turns (synthesis disabled)", 1)[1].split("## Claude", 1)[0]
         assert "Mock Claude report." in agreed_body and "Mock Codex report." in agreed_body
 
         dissent_progress, _, dissent_transcript = run_case(
             root, fake_bin, "synthesis-dissent", "synthesis_dissent", synthesize=True,
         )
         assert "synthesis recovery failed" in dissent_progress
-        agreed_body = dissent_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        agreed_body = dissent_transcript.split("## Agreeing turns (synthesis failed)", 1)[1].split("## Claude", 1)[0]
         assert "Mock Codex report." in agreed_body and "I reject" not in agreed_body
 
         control_progress, _, control_transcript = run_case(
             root, fake_bin, "synthesis-control-only", "synthesis_control_only", synthesize=True,
         )
         assert "synthesis recovery failed" in control_progress
-        agreed_body = control_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        agreed_body = control_transcript.split("## Agreeing turns (synthesis failed)", 1)[1].split("## Claude", 1)[0]
         assert "Mock Codex report." in agreed_body and "VERDICT: DISAGREE" not in agreed_body
 
         compression, _, compressed = run_case(root, fake_bin, "compressed-report", "oversize")
@@ -1476,7 +1478,7 @@ def main():
         assert three_transcript.count("## Claude") == 1
         assert three_transcript.count("## Codex") == 1
         assert three_transcript.count("## Gemini") == 1
-        agreed_body = three_transcript.split("## Agreed answer", 1)[1].split("## Claude", 1)[0]
+        agreed_body = three_transcript.split("## Agreeing turns (synthesis disabled)", 1)[1].split("## Claude", 1)[0]
         assert "Claude (agreed):" in agreed_body and "Codex (agreed):" in agreed_body and "Gemini (agreed):" in agreed_body
         three_manifest = json.loads((root / "three-model-consensus.progress.md.protocol.json").read_text())
         assert three_manifest["participants"] == ["Claude", "Codex", "Gemini"]
@@ -1890,6 +1892,8 @@ def main():
         assert [p["participant"] for p in pins_data["blind_pins"]] == ["Claude", "Codex", "Gemini"]
         import hashlib
         for entry in pins_data["blind_pins"]:
+            assert entry["text"].endswith("\nVERDICT: PIN"), entry["text"]
+            assert "elapsed: 1 second" not in entry["text"]
             assert entry["sha256"] == hashlib.sha256(entry["text"].encode("utf-8")).hexdigest()
             expected_body_sha = hashlib.sha256(symbols["report_body"](entry["text"]).encode("utf-8")).hexdigest()
             assert entry["body_sha256"] == expected_body_sha

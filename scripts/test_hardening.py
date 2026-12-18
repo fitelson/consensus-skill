@@ -2809,6 +2809,68 @@ class AuditRepairHardeningTests(RunnerCase):
         returned = run_with_output(text_crlf)
         self.assertEqual(self.helper("verdict_of")(returned), "AGREE")
 
+    def test_blind_pin_verdict_and_runner_elapsed(self):
+        validate = self.helper("validate_report")
+        normalize = self.helper("normalize_report")
+        runner_elapsed = self.helper("runner_elapsed")
+        fmt_dur = self.helper("fmt_dur")
+
+        pin_report = report(verdict="PIN")
+        agree_report = report(verdict="AGREE")
+        disagree_report = report(verdict="DISAGREE")
+
+        # Blind pins accept only VERDICT: PIN; normal turns reject VERDICT: PIN.
+        validate(pin_report, blind_pin=True)
+        for bad in (agree_report, disagree_report):
+            with self.assertRaises(self.runner.InvalidReport) as err:
+                validate(bad, blind_pin=True)
+            self.assertIn("VERDICT: PIN", str(err.exception))
+        with self.assertRaises(self.runner.InvalidReport) as err:
+            validate(pin_report, blind_pin=False)
+        self.assertIn("VERDICT: AGREE or VERDICT: DISAGREE", str(err.exception))
+
+        # Normalization preserves decorated VERDICT: PIN.
+        for raw_verdict in ("**VERDICT: pin.**", "VERDICT: **pin**", "final verdict: pin."):
+            decorated = f"{checkpoint()}\n\nIndependent derivation.\n{raw_verdict}"
+            norm = normalize(decorated)
+            self.assertEqual(self.helper("verdict_of")(norm), "PIN", raw_verdict)
+            validate(norm, blind_pin=True)
+
+        # runner_elapsed replaces the last completed checkpoint, ignores fences,
+        # preserves CRLF, inserts missing elapsed, and leaves Unicode separators intact.
+        expected_dur = fmt_dur(12.4)
+        sample = (
+            "```\nCHECKPOINT\nelapsed: fenced\nEND CHECKPOINT\n```\n"
+            "CHECKPOINT\nelapsed: 1s\ntentative_verdict: early\n"
+            "new_results: NONE: interim\ncurrent_obstruction: none\n"
+            "next_bounded_step: continue\ntoken_cost: unavailable\nEND CHECKPOINT\n"
+            "Line\u2028with\u2029sep.\n"
+            "CHECKPOINT\relapsed: 999s\r\n"
+        )
+        # No completed second block -> updates first real completed block only.
+        out_partial = runner_elapsed(sample, 12.4)
+        self.assertIn("elapsed: fenced", out_partial)
+        self.assertIn(f"elapsed: {expected_dur}\n", out_partial)
+        self.assertIn("Line\u2028with\u2029sep.", out_partial)
+
+        # Two completed blocks -> updates only the last completed block, preserving CRLF.
+        crlf_two = (
+            "CHECKPOINT\r\nelapsed: 1s\r\nEND CHECKPOINT\r\n"
+            "CHECKPOINT\r\nelapsed: unavailable\r\nEND CHECKPOINT\r\n"
+        )
+        out_two = runner_elapsed(crlf_two, 12.4)
+        self.assertIn("elapsed: 1s\r\n", out_two)
+        self.assertIn(f"elapsed: {expected_dur}\r\n", out_two)
+        self.assertNotIn("unavailable", out_two)
+
+        # Missing elapsed field -> inserted right after CHECKPOINT.
+        missing_el = "CHECKPOINT\r\ntentative_verdict: testing\r\nEND CHECKPOINT\r\n"
+        out_ins = runner_elapsed(missing_el, 12.4)
+        self.assertIn(f"CHECKPOINT\r\nelapsed: {expected_dur}\r\n", out_ins)
+
+        # No completed checkpoint -> unchanged.
+        self.assertEqual(runner_elapsed("plain text", 12.4), "plain text")
+
 
 if __name__ == "__main__":
     unittest.main()

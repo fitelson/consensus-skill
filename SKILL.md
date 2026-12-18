@@ -56,9 +56,12 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Read
   default. Recovery resumes the same session within a bounded 600 seconds,
   without new research or tools. A cap or transport failure is not `DISAGREE`.
 - Request one six-field `CHECKPOINT`, a substantive answer and an exact final
-  `VERDICT: AGREE` or `VERDICT: DISAGREE`. Required fields are `elapsed`,
+  `VERDICT: AGREE` or `VERDICT: DISAGREE` (or `VERDICT: PIN` on unscored
+  Phase-0 `--blind-pins` turns). Required fields are `elapsed`,
   `tentative_verdict`, `new_results`, `current_obstruction`, `next_bounded_step`,
-  and `token_cost`. For completed reports the runner can keep the latest
+  and `token_cost`. Models write `elapsed: unavailable`; the runner injects its
+  measured per-call wall time into streamed checkpoints and returned reports.
+  For completed reports the runner can keep the latest
   checkpoint, read bulleted fields, fill missing metadata and normalize a decorated
   or misplaced verdict. Check `report format repaired` entries in the progress
   log. Strict validation follows repair. A missing checkpoint block or vote
@@ -235,7 +238,9 @@ on the same line as the tag. Keep the final `VERDICT: AGREE` or
 - `--save FILE`: atomic Markdown transcript path.
 - `--progress FILE`: fsynced Markdown event log path.
 - `--overwrite`: explicit existing-output reuse, never path collisions.
-- `--no-synthesize`: use all N final agreeing turns rather than a fresh synthesis.
+- `--no-synthesize`: use all N final agreeing turns rather than a fresh synthesis
+  (labeled `Agreeing turns (synthesis disabled)`; failed synthesis uses
+  `Agreeing turns (synthesis failed)`).
 - `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256` and
   `body_sha256`) into private `<progress>.pins.json` before any peer output is
   revealed in Round 1 (ordered by `--participants`/`--first`; all runner
@@ -261,8 +266,9 @@ on the same line as the tag. Keep the final `VERDICT: AGREE` or
   automatic selection. It may name a provider outside `--participants`.
 
 *(Credit: the blind Turn-0 pin, Danger Pass, and isolated cold-reader designs
-are adapted from Jacob Lettie and the Purity of Pure team's guide, Checkable by
-Design.)*
+are adapted from ideas in Jacob Lettie and the Purity of Pure team's guide, Checkable by
+Design; `VERDICT: PIN`, runner-measured per-call `elapsed`, and explicit
+synthesis-fallback headings were contributed by Jacob Lettie and his team.)*
 
 ## Validation
 

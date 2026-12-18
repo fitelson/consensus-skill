@@ -90,8 +90,10 @@ Protocol identity is `PROTOCOL_VERSION = 3`. Preserve these properties:
 8. Validate one coherent completed report using LF-only line boundaries: its
    final complete six-field `CHECKPOINT` (strict unindented fields; Markdown
    fenced code examples ignored), a nonempty substantive answer (empty fences
-   rejected), and a final-line `VERDICT: AGREE` or `VERDICT: DISAGREE`,
-   literally with no case or surrounding-space normalization in the validator.
+   rejected), and a final-line `VERDICT: AGREE` or `VERDICT: DISAGREE`
+   (`VERDICT: PIN` on unscored Phase-0 `--blind-pins` turns, rejected on normal
+   turns), literally with no case or surrounding-space normalization in the
+   validator. The runner replaces `elapsed` with its measured per-call wall time.
    After basic newline normalization, `normalize_report` leaves valid reports
    unchanged and attempts deterministic repairs on malformed reports within
    the delivery limit. Log repairs before strict validation. Never infer an

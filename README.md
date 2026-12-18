@@ -183,7 +183,9 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 - `--first {claude,codex,gemini}`: opening participant (must be in `--participants`);
 - `--synthesizer {claude,codex,gemini}`: participant that writes the final synthesis
   (default: Claude if participating, else first participant);
-- `--no-synthesize`: return all N final agreeing turns without a fresh synthesis;
+- `--no-synthesize`: return all N final agreeing turns without a fresh synthesis
+  (headed `Agreeing turns (synthesis disabled)`; failed synthesis uses
+  `Agreeing turns (synthesis failed)`);
 - `--no-save`: do not write the Markdown transcript; the progress log, private
   journals for all active participants, and protocol manifest are still written;
 - `--blind-pins`: Phase-0 independent Turn-0 pins hashed (`sha256` and `body_sha256`) to private
@@ -204,7 +206,9 @@ Run `consensus --help` for the complete CLI reference. Important options are:
 
 The `--blind-pins`, `--danger-pass`, and `--cold-reader` options are adapted
 from ideas in Jacob Lettie and the Purity of Pure team's guide, *Checkable by
-Design*.
+Design*. The unscored `VERDICT: PIN` marker, runner-measured per-call `elapsed`
+field, and explicit synthesis-fallback headings were contributed by Jacob
+Lettie and his team.
 
 ## Durability and convergence
 
@@ -232,8 +236,10 @@ reset semantic state. Normal
 unfinished work resumes the same research session at the next tranche.
 
 The runner validates a completed report after normalizing its format. It
-requires one six-field `CHECKPOINT`, a substantive answer and an exact final
-`VERDICT: AGREE` or `VERDICT: DISAGREE`. If a model repeats an interim
+requires one six-field `CHECKPOINT` (the runner replaces `elapsed` with its
+measured per-call wall time), a substantive answer and an exact final
+`VERDICT: AGREE` or `VERDICT: DISAGREE` (`VERDICT: PIN` on unscored Phase-0
+blind pins). If a model repeats an interim
 checkpoint before its final one, the runner keeps the latest block. It can
 also repair decorated controls, fill missing metadata and move the last
 recognized verdict to the end. Look for `report format repaired` in the
